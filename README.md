@@ -67,12 +67,14 @@ CUDA is opt-in; device tests require an explicit `CMAKE_CUDA_ARCHITECTURES`.
 
 ```sh
 fortgen-codegen fortran test/reciprocal_kernel.fgir reciprocal.f90
-fortgen-codegen cuda|cuda-batch|python INPUT [OUTPUT]
+fortgen-codegen cuda|cuda-batch|metal|python|jax INPUT [OUTPUT]
 fortgen-tile x86_64_avx2_fma 8 6 4 0 dgemm_tile dgemm_tile.c
 ```
 
 The compiled tests compare emitted kernels against independent quad-precision
-reference formulas.
+reference formulas. The `jax` backend emits a `jax.numpy` function with binary64
+enabled, which `jax.jit`, `jax.vmap` and `jax.grad` accept; its value test is
+skipped where JAX is not installed.
 
 ## Modules
 
@@ -83,7 +85,7 @@ reference formulas.
 | `fortgen_banner` | provenance headers for generated files |
 | `fortgen_kernel_ir` | scalar computation DAG |
 | `fortgen_ir_text` | kernel IR serialisation |
-| `fortgen_kernel_emit` | Fortran, CUDA and Python emission |
+| `fortgen_kernel_emit` | Fortran, CUDA, Metal, Python and JAX emission |
 | `fortgen_kernel_target`, `fortgen_precision` | target and precision descriptors |
 | `fortgen_precision_emit`, `fortgen_storage` | CPU precision variants and half-precision codecs |
 | `fortgen_tensor_emit` | tensor-product schedules |

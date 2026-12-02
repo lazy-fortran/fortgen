@@ -61,6 +61,11 @@ source-dir = "test"
 main = "test_python_emitter.f90"
 
 [[test]]
+name = "test_jax_emitter"
+source-dir = "test"
+main = "test_jax_emitter.f90"
+
+[[test]]
 name = "test_metal_emitter"
 source-dir = "test"
 main = "test_metal_emitter.f90"

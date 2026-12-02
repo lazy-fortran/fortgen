@@ -316,6 +316,10 @@ if(FORTGEN_BUILD_TESTING)
     target_link_libraries(test_python_emitter PRIVATE fortgen)
     add_test(NAME python_emitter COMMAND test_python_emitter
         ${CMAKE_CURRENT_SOURCE_DIR}/test/python_kernel.fgir)
+    add_executable(test_jax_emitter test/test_jax_emitter.f90)
+    target_link_libraries(test_jax_emitter PRIVATE fortgen)
+    add_test(NAME jax_emitter COMMAND test_jax_emitter
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/python_kernel.fgir)
     add_executable(test_metal_emitter test/test_metal_emitter.f90)
     target_link_libraries(test_metal_emitter PRIVATE fortgen)
     add_test(NAME metal_emitter COMMAND test_metal_emitter
@@ -351,6 +355,11 @@ if(FORTGEN_BUILD_TESTING)
                 $<TARGET_FILE:fortgen-codegen>
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/select_kernel.fgir)
         set_tests_properties(python_select PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME jax_kernel
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test/test_jax_kernel.py
+                $<TARGET_FILE:fortgen-codegen> ${CMAKE_CURRENT_SOURCE_DIR}/test)
+        set_tests_properties(jax_kernel PROPERTIES SKIP_RETURN_CODE 77)
     endif()
     foreach(precision real64 real32 mixed)
         configure_file(test/device/batch.fgir.in
