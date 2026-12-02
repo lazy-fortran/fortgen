@@ -26,12 +26,14 @@ module fortgen_kernel_emit
     use fortgen_names, only: valid_fortran_name, same_fortran_name, map_fortran_names
     use fortgen_buffer, only: buffer_t
     use fortgen_layout, only: wrap_fortran_source
+    use fortgen_batch_layout, only: batch_layout_t, GROUP_INPUT, GROUP_OUTPUT, &
+        layout_is_batch, validate_batch_layout, group_column_text
     implicit none
     private
 
     public :: kernel_emission_policy_t, kernel_emit_spec_t
     public :: emit_fortran_kernel_ir, emit_cuda_device_ir, emit_python_kernel_ir
-    public :: emit_jax_kernel_ir
+    public :: emit_jax_kernel_ir, emit_fortran_batch_ir, emit_jax_batch_ir
     public :: emit_cuda_batch_ir, emit_metal_device_ir
     public :: TARGET_DEFAULT, TARGET_FORTRAN_CPU
     public :: TARGET_FORTRAN_OPENMP_TARGET, TARGET_FORTRAN_OPENACC
@@ -80,6 +82,11 @@ module fortgen_kernel_emit
         !! Python and JAX backends only: optional docstring of the emitted
         !! function.
         type(str_t) :: docstring
+        !> Batch emitters only: group arrays and uniform arguments.
+        type(batch_layout_t) :: layout
+        !> Fortran batch only: run the loop on a thread team. Leave it off when
+        !> the caller is inside its own parallel region.
+        logical :: batch_threaded = .false.
     end type kernel_emit_spec_t
 
 contains
@@ -159,7 +166,8 @@ contains
     end function emit_metal_device_ir
 
     function emit_cuda_batch_ir(ir, spec, ok, message) result(source)
-        !! Packed structure-of-arrays boundary: field j starts at j*n.
+        !! Without a batch layout, one packed structure-of-arrays boundary:
+        !! field j starts at j*n. With one, a pointer per group.
         !! The caller owns allocation, stream, launch geometry and reductions.
         type(kernel_ir_t), intent(in) :: ir
         type(kernel_emit_spec_t), intent(in) :: spec
@@ -180,6 +188,10 @@ contains
         end if
         leaf = emit_cuda_device_ir(ir, spec, ok, message)
         if (.not. ok) return
+        if (layout_is_batch(spec%layout)) then
+            source = emit_cuda_group_batch(spec, leaf, ok, message)
+            return
+        end if
         name = chars(spec%name)
         ok = .false.
         message = 'CUDA batch name exceeds 63 characters with _batch suffix'
@@ -234,6 +246,536 @@ contains
         ok = .true.
         message = ''
     end function emit_cuda_batch_ir
+
+    !> Emit `subroutine name_batch(batch_n, groups..., uniforms...)`. It
+    !> passes the group columns to an internal procedure whose loop over the
+    !> points evaluates the kernel body in place, so the loop contains no call
+    !> that the compiler would have to inline. Groups come in layout order,
+    !> uniform arguments in argument order.
+    function emit_fortran_batch_ir(ir, spec, ok, message) result(source)
+        type(kernel_ir_t), intent(in) :: ir
+        type(kernel_emit_spec_t), intent(in) :: spec
+        logical, intent(out) :: ok
+        character(:), allocatable, intent(out) :: message
+        type(str_t) :: source
+        type(kernel_ir_t) :: mapped_ir, prepared
+        type(kernel_emit_spec_t) :: mapped_spec
+        type(str_t), allocatable :: original_names(:), emitted_names(:)
+        logical, allocatable :: changed_names(:)
+        character(:), allocatable :: name
+        integer :: k
+
+        source = str("")
+        call check_batch_spec(ir, spec, BACKEND_FORTRAN, ok, message)
+        if (.not. ok) return
+        call prepare_fortran_ir(ir, spec, mapped_ir, mapped_spec, original_names, &
+            emitted_names, changed_names, ok, message)
+        if (.not. ok) return
+        call validate(mapped_ir, mapped_spec, BACKEND_FORTRAN, ok, message)
+        if (.not. ok) return
+        call validate_batch_layout(spec%layout, mapped_spec%args, mapped_spec%outputs, &
+            [character(len=64) :: "batch_n", "batch_i", chars(spec%name)//"_batch", &
+            chars(spec%name)//"_columns"], ok, message)
+        if (.not. ok) return
+        do k = 1, size(mapped_spec%args) + size(mapped_spec%outputs)
+            if (k <= size(mapped_spec%args)) then
+                name = chars(mapped_spec%args(k))
+            else
+                name = chars(mapped_spec%outputs(k - size(mapped_spec%args)))
+            end if
+            if (same_fortran_name(name, "batch_n") .or. same_fortran_name(name, "batch_i")) then
+                ok = .false.
+                message = "kernel emitter: name is reserved by the batch loop: "//name
+                return
+            end if
+        end do
+        call apply_emission_policy(mapped_ir, mapped_spec%policy, prepared, ok, message)
+        if (.not. ok) return
+        source = emit_fortran_batch_source(prepared, mapped_spec, original_names, &
+            emitted_names, changed_names)
+    end function emit_fortran_batch_ir
+
+    subroutine check_batch_spec(ir, spec, backend, ok, message)
+        type(kernel_ir_t), intent(in) :: ir
+        type(kernel_emit_spec_t), intent(in) :: spec
+        integer, intent(in) :: backend
+        logical, intent(out) :: ok
+        character(:), allocatable, intent(out) :: message
+
+        ok = .false.
+        message = ""
+        if (.not. layout_is_batch(spec%layout)) then
+            message = "kernel emitter: batch emission needs a batch layout"
+            return
+        end if
+        if (kernel_ir_is_typed(ir) .or. allocated(spec%arg_types) .or. &
+            allocated(spec%output_types)) then
+            message = "kernel emitter: typed batch kernels are not supported"
+            return
+        end if
+        if (len(chars(spec%name)) + 6 > 63) then
+            message = "kernel emitter: name is too long for the _batch suffix"
+            return
+        end if
+        if (backend == BACKEND_FORTRAN) then
+            if (spec%target /= TARGET_DEFAULT .and. spec%target /= TARGET_FORTRAN_CPU) then
+                message = "kernel emitter: Fortran batch emission needs a host target"
+                return
+            end if
+            if (spec%pure_procedure .and. spec%batch_threaded) then
+                message = "kernel emitter: a threaded batch cannot be pure"
+                return
+            end if
+        end if
+        ok = .true.
+    end subroutine check_batch_spec
+
+    function emit_fortran_batch_source(ir, spec, original_names, emitted_names, &
+            changed_names) result(source)
+        type(kernel_ir_t), intent(in) :: ir
+        type(kernel_emit_spec_t), intent(in) :: spec
+        type(str_t), intent(in) :: original_names(:), emitted_names(:)
+        logical, intent(in) :: changed_names(:)
+        type(str_t) :: source
+        type(kernel_ir_t) :: body
+        type(strbuf_t) :: b
+        character(:), allocatable :: prefix, rhs, producer, message, in_kind, out_kind
+        character(:), allocatable :: tmp_kind, name, inner, pure_prefix
+        logical :: ok, first
+        logical, allocatable :: skip_nodes(:), varying(:)
+        integer, allocatable :: use_counts(:)
+        integer :: k, g, j
+        type(batch_layout_t) :: layout
+
+        layout = spec%layout
+        call count_ir_uses(ir, use_counts)
+        call mark_fma_children(ir, spec%policy, use_counts, skip_nodes)
+        prefix = chars(spec%temp_prefix)
+        if (len(prefix) == 0) prefix = "t"
+        producer = chars(spec%producer)
+        if (len(producer) == 0) producer = "fortgen"
+        name = chars(spec%name)//"_batch"
+        inner = chars(spec%name)//"_columns"
+        pure_prefix = ""
+        if (spec%pure_procedure) pure_prefix = "pure "
+        in_kind = "real(real64)"
+        out_kind = "real(real64)"
+        tmp_kind = "real(real64)"
+        if (spec%precision /= PRECISION_REAL64) then
+            in_kind = "real(real32)"
+            tmp_kind = "real(real32)"
+        end if
+        if (spec%precision == PRECISION_REAL32) out_kind = "real(real32)"
+        allocate (varying(size(spec%args)))
+        varying = layout%arg_group /= 0
+
+        ! Inside the column procedure a varying argument is a rank-one array
+        ! of its own name.
+        body = ir
+        do k = 1, body%n_nodes
+            if (body%nodes(k)%operation /= IR_SYMBOL) cycle
+            do j = 1, size(spec%args)
+                if (chars(body%nodes(k)%name) /= chars(spec%args(j))) cycle
+                if (varying(j)) body%nodes(k)%name = str(chars(spec%args(j))//"(batch_i)")
+                exit
+            end do
+        end do
+
+        call b%append("! Generated by "//producer//". Do not edit.")
+        call b%newline()
+        call append_provenance(b, spec, "!")
+        call append_name_mapping(b, original_names, emitted_names, changed_names, "!")
+        call b%append(pure_prefix//"subroutine "//name//"(batch_n")
+        do g = 1, size(layout%names)
+            call b%append(", "//chars(layout%names(g)))
+        end do
+        do j = 1, size(spec%args)
+            if (.not. varying(j)) call b%append(", "//chars(spec%args(j)))
+        end do
+        call b%append(")")
+        call b%newline()
+        call append_kind_use(b, spec%precision)
+        call append_special_use(b, ir, spec)
+        call b%append("    implicit none")
+        call b%newline()
+        call b%append("    integer, intent(in) :: batch_n")
+        call b%newline()
+        do g = 1, size(layout%names)
+            if (layout%roles(g) == GROUP_INPUT) then
+                call b%append("    "//in_kind//", intent(in) :: ")
+            else
+                call b%append("    "//out_kind//", intent(out) :: ")
+            end if
+            call b%append(chars(layout%names(g))//"(batch_n")
+            if (layout%widths(g) > 0) call b%append(", "//chars(str(layout%widths(g))))
+            call b%append(")")
+            call b%newline()
+        end do
+        do j = 1, size(spec%args)
+            if (varying(j)) cycle
+            call b%append("    "//in_kind//", intent(in) :: "//chars(spec%args(j)))
+            call b%newline()
+        end do
+        call b%newline()
+        ! Columns of a group are contiguous sections and pass without a copy.
+        call b%append("    call "//inner//"(batch_n")
+        do j = 1, size(spec%args)
+            g = layout%arg_group(j)
+            if (g == 0) then
+                call b%append(", "//chars(spec%args(j)))
+            else
+                call b%append(", "//group_section(g, layout%arg_column(j)))
+            end if
+        end do
+        do k = 1, size(spec%outputs)
+            call b%append(", "//group_section(layout%output_group(k), layout%output_column(k)))
+        end do
+        call b%append(")")
+        call b%newline()
+        call b%newline()
+        call b%append("contains")
+        call b%newline()
+        call b%newline()
+        ! Distinct dummies cannot alias, so the compiler vectorises the loop
+        ! without runtime overlap checks between the many columns.
+        call b%append("    "//pure_prefix//"subroutine "//inner//"(batch_n")
+        do j = 1, size(spec%args)
+            call b%append(", "//chars(spec%args(j)))
+        end do
+        do k = 1, size(spec%outputs)
+            call b%append(", "//chars(spec%outputs(k)))
+        end do
+        call b%append(")")
+        call b%newline()
+        call b%append("        integer, intent(in) :: batch_n")
+        call b%newline()
+        do j = 1, size(spec%args)
+            call b%append("        "//in_kind//", intent(in) :: "//chars(spec%args(j)))
+            if (varying(j)) call b%append("(batch_n)")
+            call b%newline()
+        end do
+        do k = 1, size(spec%outputs)
+            call b%append("        "//out_kind//", intent(out) :: "//chars(spec%outputs(k))// &
+                "(batch_n)")
+            call b%newline()
+        end do
+        call b%append("        integer :: batch_i")
+        call b%newline()
+        if (count_compounds(ir, skip_nodes) > 0) then
+            call b%append("        "//tmp_kind//" :: ")
+            first = .true.
+            do k = 1, ir%n_nodes
+                if (.not. is_compound(ir%nodes(k)%operation)) cycle
+                if (skip_nodes(k)) cycle
+                if (.not. first) call b%append(", ")
+                call b%append(prefix//chars(str(k)))
+                first = .false.
+            end do
+            call b%newline()
+        end if
+        call b%newline()
+        if (spec%batch_threaded) then
+            ! Temporaries are private to each thread, the columns shared.
+            call b%append("        !$omp parallel do schedule(static) default(private) "// &
+                "shared(batch_n")
+            do j = 1, size(spec%args)
+                call b%append(", "//chars(spec%args(j)))
+            end do
+            do k = 1, size(spec%outputs)
+                call b%append(", "//chars(spec%outputs(k)))
+            end do
+            call b%append(")")
+            call b%newline()
+        end if
+        call b%append("        do batch_i = 1, batch_n")
+        call b%newline()
+        ! Outputs that are atoms are stored first, the others as soon as
+        ! their node is computed, so no output stays live to the end.
+        do k = 1, size(body%outputs)
+            if (is_compound(body%nodes(body%outputs(k))%operation)) cycle
+            call append_output_store(k)
+        end do
+        do k = 1, body%n_nodes
+            if (.not. is_compound(body%nodes(k)%operation)) cycle
+            if (skip_nodes(k)) cycle
+            rhs = render_node(body, k, prefix, BACKEND_FORTRAN, spec%policy, use_counts, &
+                spec%precision, ok, message)
+            if (.not. ok) error stop "validated kernel IR became unrenderable"
+            call b%append("            "//prefix//chars(str(k))//" = "//rhs)
+            call b%newline()
+            do j = 1, size(body%outputs)
+                if (body%outputs(j) == k) call append_output_store(j)
+            end do
+        end do
+        call b%append("        end do")
+        call b%newline()
+        if (spec%batch_threaded) then
+            call b%append("        !$omp end parallel do")
+            call b%newline()
+        end if
+        call b%append("    end subroutine "//inner)
+        call b%newline()
+        call b%append("end subroutine "//name)
+        call b%newline()
+        source = wrap_fortran_lines(b%to_str())
+
+    contains
+
+        function group_section(group, column) result(text)
+            integer, intent(in) :: group, column
+            character(:), allocatable :: text
+
+            if (layout%widths(group) == 0) then
+                text = chars(layout%names(group))
+            else
+                text = chars(layout%names(group))//"(:, "//chars(str(column))//")"
+            end if
+        end function group_section
+
+        subroutine append_output_store(output)
+            integer, intent(in) :: output
+
+            call b%append("            "//chars(spec%outputs(output))//"(batch_i) = "// &
+                operand_reference(body, body%outputs(output), prefix, BACKEND_FORTRAN, &
+                spec%precision))
+            call b%newline()
+        end subroutine append_output_store
+    end function emit_fortran_batch_source
+
+    subroutine append_kind_use(b, precision)
+        type(strbuf_t), intent(inout) :: b
+        integer, intent(in) :: precision
+
+        if (precision == PRECISION_REAL64) then
+            call b%append("    use, intrinsic :: iso_fortran_env, only: real64")
+        else if (precision == PRECISION_REAL32) then
+            call b%append("    use, intrinsic :: iso_fortran_env, only: real32")
+        else
+            call b%append("    use, intrinsic :: iso_fortran_env, only: real32, real64")
+        end if
+        call b%newline()
+    end subroutine append_kind_use
+
+    !> Emit the JAX leaf and `name_batch(groups..., uniforms...)`, which maps
+    !> the leaf over the rows of the input groups with `jax.vmap` and returns
+    !> the output groups, one array of shape (n, width) or (n,) each, in
+    !> layout order: a tuple when there are several.
+    function emit_jax_batch_ir(ir, spec, ok, message) result(source)
+        type(kernel_ir_t), intent(in) :: ir
+        type(kernel_emit_spec_t), intent(in) :: spec
+        logical, intent(out) :: ok
+        character(:), allocatable, intent(out) :: message
+        type(str_t) :: source, leaf
+        type(strbuf_t) :: b
+        type(batch_layout_t) :: layout
+        character(:), allocatable :: name, inputs
+        integer :: g, j, k, n_out_groups
+        logical :: first
+
+        source = str("")
+        call check_batch_spec(ir, spec, BACKEND_JAX, ok, message)
+        if (.not. ok) return
+        name = chars(spec%name)
+        call validate_batch_layout(spec%layout, spec%args, spec%outputs, &
+            [character(len=64) :: "point", "out", "jax", "jnp", name, name//"_batch"], &
+            ok, message)
+        if (.not. ok) return
+        layout = spec%layout
+        do g = 1, size(layout%names)
+            if (python_reserved(chars(layout%names(g)), BACKEND_JAX)) then
+                ok = .false.
+                message = "kernel emitter: group name is reserved in JAX: "// &
+                    chars(layout%names(g))
+                return
+            end if
+        end do
+        leaf = emit_jax_kernel_ir(ir, spec, ok, message)
+        if (.not. ok) return
+
+        inputs = ""
+        do g = 1, size(layout%names)
+            if (layout%roles(g) /= GROUP_INPUT) cycle
+            if (len(inputs) > 0) inputs = inputs//", "
+            inputs = inputs//chars(layout%names(g))
+        end do
+        if (len(inputs) == 0) then
+            ok = .false.
+            message = "kernel emitter: JAX batch needs an input group to map over"
+            return
+        end if
+        call b%append(chars(leaf))
+        call b%newline()
+        call b%newline()
+        call b%append("def "//name//"_batch(")
+        first = .true.
+        do g = 1, size(layout%names)
+            if (layout%roles(g) /= GROUP_INPUT) cycle
+            if (.not. first) call b%append(", ")
+            call b%append(chars(layout%names(g)))
+            first = .false.
+        end do
+        do j = 1, size(spec%args)
+            if (layout%arg_group(j) /= 0) cycle
+            if (.not. first) call b%append(", ")
+            call b%append(chars(spec%args(j)))
+            first = .false.
+        end do
+        call b%append("):")
+        call b%newline()
+        call b%append("    def point("//inputs//"):")
+        call b%newline()
+        call b%append("        out = ")
+        if (size(spec%outputs) == 1) call b%append("(")
+        call b%append(name//"(")
+        do j = 1, size(spec%args)
+            if (j > 1) call b%append(", ")
+            g = layout%arg_group(j)
+            if (g == 0) then
+                call b%append(chars(spec%args(j)))
+            else if (layout%widths(g) == 0) then
+                call b%append(chars(layout%names(g)))
+            else
+                call b%append(chars(layout%names(g))//"["// &
+                    chars(str(layout%arg_column(j) - 1))//"]")
+            end if
+        end do
+        call b%append(")")
+        if (size(spec%outputs) == 1) call b%append(",)")
+        call b%newline()
+        call b%append("        return (")
+        n_out_groups = 0
+        do g = 1, size(layout%names)
+            if (layout%roles(g) /= GROUP_OUTPUT) cycle
+            n_out_groups = n_out_groups + 1
+            if (n_out_groups > 1) call b%append(", ")
+            if (layout%widths(g) == 0) then
+                do k = 1, size(spec%outputs)
+                    if (layout%output_group(k) == g) call b%append("out["// &
+                        chars(str(k - 1))//"]")
+                end do
+            else
+                call b%append("jnp.stack([")
+                do j = 1, layout%widths(g)
+                    do k = 1, size(spec%outputs)
+                        if (layout%output_group(k) /= g) cycle
+                        if (layout%output_column(k) /= j) cycle
+                        if (j > 1) call b%append(", ")
+                        call b%append("out["//chars(str(k - 1))//"]")
+                    end do
+                end do
+                call b%append("])")
+            end if
+        end do
+        if (n_out_groups == 1) call b%append(",")
+        call b%append(")")
+        call b%newline()
+        call b%append("    result = jax.vmap(point)("//inputs//")")
+        call b%newline()
+        if (n_out_groups == 1) then
+            call b%append("    return result[0]")
+        else
+            call b%append("    return result")
+        end if
+        call b%newline()
+        source = b%to_str()
+    end function emit_jax_batch_ir
+
+    !> CUDA batch over a layout: one thread per point calls the device leaf
+    !> with column c of a group read at `group[(c - 1)*batch_n + i]`, so
+    !> consecutive threads touch consecutive addresses.
+    function emit_cuda_group_batch(spec, leaf, ok, message) result(source)
+        type(kernel_emit_spec_t), intent(in) :: spec
+        type(str_t), intent(in) :: leaf
+        logical, intent(out) :: ok
+        character(:), allocatable, intent(out) :: message
+        type(str_t) :: source
+        type(strbuf_t) :: b
+        type(batch_layout_t) :: layout
+        character(:), allocatable :: name, input_type, output_type
+        integer :: g, j
+        logical :: first
+
+        source = str("")
+        name = chars(spec%name)
+        call validate_batch_layout(spec%layout, spec%args, spec%outputs, &
+            [character(len=64) :: "batch_n", "batch_i", name, name//"_batch"], &
+            ok, message)
+        if (.not. ok) return
+        layout = spec%layout
+        input_type = "double"
+        output_type = "double"
+        if (spec%precision /= PRECISION_REAL64) input_type = "float"
+        if (spec%precision == PRECISION_REAL32) output_type = "float"
+        call b%append("#include <cstddef>")
+        call b%newline()
+        call b%append("#include <cmath>")
+        call b%newline()
+        call b%append(chars(leaf))
+        call b%newline()
+        call b%append("static __global__ void "//name//"_batch(")
+        call b%newline()
+        call b%append("    std::size_t batch_n")
+        do g = 1, size(layout%names)
+            if (layout%roles(g) == GROUP_INPUT) then
+                call b%append(", const "//input_type//"* "//chars(layout%names(g)))
+            else
+                call b%append(", "//output_type//"* "//chars(layout%names(g)))
+            end if
+        end do
+        do j = 1, size(spec%args)
+            if (layout%arg_group(j) == 0) call b%append(", "//input_type//" "// &
+                chars(spec%args(j)))
+        end do
+        call b%append(") {")
+        call b%newline()
+        call b%append("    const std::size_t batch_i = std::size_t(blockIdx.x)"// &
+            "*blockDim.x + threadIdx.x;")
+        call b%newline()
+        call b%append("    if (batch_i >= batch_n) return;")
+        call b%newline()
+        call b%append("    "//name//"(")
+        call b%newline()
+        first = .true.
+        do j = 1, size(spec%args)
+            if (.not. first) then
+                call b%append(",")
+                call b%newline()
+            end if
+            first = .false.
+            g = layout%arg_group(j)
+            if (g == 0) then
+                call b%append("        "//chars(spec%args(j)))
+            else
+                call b%append("        "//cuda_column(g, layout%arg_column(j)))
+            end if
+        end do
+        do j = 1, size(spec%outputs)
+            if (.not. first) then
+                call b%append(",")
+                call b%newline()
+            end if
+            first = .false.
+            call b%append("        &"//cuda_column(layout%output_group(j), &
+                layout%output_column(j)))
+        end do
+        call b%newline()
+        call b%append("    );")
+        call b%newline()
+        call b%append("}")
+        call b%newline()
+        source = b%to_str()
+        ok = .true.
+
+    contains
+
+        function cuda_column(group, column) result(text)
+            integer, intent(in) :: group, column
+            character(:), allocatable :: text
+
+            text = chars(layout%names(group))//"["//chars(str(column - 1))// &
+                "*batch_n + batch_i]"
+        end function cuda_column
+    end function emit_cuda_group_batch
 
     !> Emit a self-contained Python function `def name(args):` returning one
     !> value, or a tuple in declared output order. Arithmetic broadcasts over

@@ -75,11 +75,31 @@ def select_kernel(codegen, fixture):
             assert close(got[j][i], want), (i, j, got[j][i], want)
 
 
+def batch_kernel(codegen, fixture):
+    source = subprocess.run([codegen, "jax-batch", fixture], check=True,
+                            capture_output=True, text=True).stdout
+    namespace = {}
+    exec(compile(source, "batch_kernel.py", "exec"), namespace)
+    kernel = jax.jit(namespace["batch_kernel_batch"])
+    n = 65
+    x = (jnp.arange(1, n + 1) - 33)/8.0
+    y = (50 - jnp.arange(1, n + 1))/16.0
+    a = 0.625
+    fg, hv = kernel(jnp.stack([y, x], axis=1), a)
+    assert fg.shape == (n, 2) and hv.shape == (n,), (fg.shape, hv.shape)
+    for i in range(n):
+        xi, yi = float(x[i]), float(y[i])
+        assert close(fg[i, 1], math.sin(xi*yi)/(1.0 + xi*xi)), i
+        assert close(fg[i, 0], max(0.0, xi) + min(yi, -1.0) + xi**3 + a), i
+        assert close(hv[i], a*xi*math.exp(yi)), i
+
+
 def main():
     codegen, test_dir = sys.argv[1:3]
     behavior(codegen, os.path.join(test_dir, "behavior_kernel.fgir"))
     python_kernel(codegen, os.path.join(test_dir, "python_kernel.fgir"))
     select_kernel(codegen, os.path.join(test_dir, "select_kernel.fgir"))
+    batch_kernel(codegen, os.path.join(test_dir, "batch_kernel.fgir"))
     print("test_jax_kernel: all checks passed with jax", jax.__version__)
 
 

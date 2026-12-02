@@ -11,6 +11,7 @@ module fortgen_ir_text
     use fortgen_kernel_target, only: target_from_name
     use fortgen_precision, only: PRECISION_REAL64, precision_from_name
     use fortgen_string, only: str, chars
+    use fortgen_batch_layout, only: layout_is_batch, GROUP_INPUT, GROUP_OUTPUT
     implicit none
     private
 
@@ -25,7 +26,8 @@ contains
         logical, intent(out) :: ok
         character(:), allocatable, intent(out) :: message
 
-        integer :: unit, ios, n_nodes, n_operands, n_args, n_outputs
+        integer :: unit, ios, n_nodes, n_operands, n_args, n_outputs, n_groups
+        integer :: group_cursor, width, column
         integer :: idx, nops, i, j, node_cursor, operand_cursor, arg_cursor, out_cursor
         integer :: root, parsed_target, parsed_precision
         integer, allocatable :: tmp_ops(:)
@@ -45,6 +47,7 @@ contains
         n_operands = 0
         n_args = 0
         n_outputs = 0
+        n_groups = 0
 
         open(newunit=unit, file=path, status="old", action="read", iostat=ios)
         if (ios /= 0) then
@@ -85,6 +88,9 @@ contains
                 n_args = n_args + 1
             case ("out")
                 n_outputs = n_outputs + 1
+            case ("group")
+                n_groups = n_groups + 1
+            case ("place")
             case ("node")
                 idx = 0
                 kind = ""
@@ -150,6 +156,17 @@ contains
         spec%regenerate_command = str("fortgen-codegen")
         arg_cursor = 0
         out_cursor = 0
+        group_cursor = 0
+        if (n_groups > 0) then
+            allocate (spec%layout%names(n_groups), spec%layout%roles(n_groups), &
+                spec%layout%widths(n_groups))
+            allocate (spec%layout%arg_group(n_args), spec%layout%arg_column(n_args), &
+                spec%layout%output_group(n_outputs), spec%layout%output_column(n_outputs))
+            spec%layout%arg_group = 0
+            spec%layout%arg_column = 0
+            spec%layout%output_group = 0
+            spec%layout%output_column = 0
+        end if
         node_cursor = 0
         operand_cursor = 0
 
@@ -180,6 +197,71 @@ contains
                 out_cursor = out_cursor + 1
                 spec%outputs(out_cursor) = str(trim(token))
                 ir%outputs(out_cursor) = root
+            case ("group")
+                ! group NAME in|out [WIDTH]; no width is a rank-one group.
+                token = ""
+                kind = ""
+                width = 0
+                read(line, *, iostat=ios) tag, token, kind
+                if (ios == 0) then
+                    read(line, *, iostat=ios) tag, token, kind, width
+                    if (ios /= 0) then
+                        width = 0
+                        ios = 0
+                    else if (width < 1) then
+                        ios = 1
+                    end if
+                end if
+                if (ios == 0 .and. trim(kind) /= "in" .and. trim(kind) /= "out") ios = 1
+                if (ios /= 0) then
+                    message = "FortGen IR: malformed group"
+                    close(unit)
+                    return
+                end if
+                group_cursor = group_cursor + 1
+                spec%layout%names(group_cursor) = str(trim(token))
+                spec%layout%widths(group_cursor) = width
+                if (trim(kind) == "in") then
+                    spec%layout%roles(group_cursor) = GROUP_INPUT
+                else
+                    spec%layout%roles(group_cursor) = GROUP_OUTPUT
+                end if
+            case ("place")
+                ! place NAME GROUP COLUMN, after the arg, out and group records.
+                token = ""
+                kind = ""
+                column = 0
+                read(line, *, iostat=ios) tag, token, kind, column
+                root = 0
+                if (ios == 0) then
+                    do i = 1, group_cursor
+                        if (chars(spec%layout%names(i)) == trim(kind)) root = i
+                    end do
+                end if
+                if (ios /= 0 .or. root == 0) then
+                    message = "FortGen IR: place names no earlier group"
+                    close(unit)
+                    return
+                end if
+                idx = 0
+                do i = 1, arg_cursor
+                    if (chars(spec%args(i)) == trim(token)) idx = i
+                end do
+                if (idx > 0) then
+                    spec%layout%arg_group(idx) = root
+                    spec%layout%arg_column(idx) = column
+                else
+                    do i = 1, out_cursor
+                        if (chars(spec%outputs(i)) == trim(token)) idx = i
+                    end do
+                    if (idx == 0) then
+                        message = "FortGen IR: place names no earlier arg or out"
+                        close(unit)
+                        return
+                    end if
+                    spec%layout%output_group(idx) = root
+                    spec%layout%output_column(idx) = column
+                end if
             case ("node")
                 idx = 0
                 kind = ""
@@ -304,6 +386,7 @@ contains
         do i = 1, size(spec%outputs)
             write(unit, "(a,1x,a,1x,i0)") "out", chars(spec%outputs(i)), ir%outputs(i)
         end do
+        if (layout_is_batch(spec%layout)) call write_layout(unit, spec)
         do i = 1, ir%n_nodes
             select case (ir%nodes(i)%operation)
             case (IR_LITERAL)
@@ -341,6 +424,34 @@ contains
         close(unit)
         ok = .true.
     end subroutine write_kernel_ir_file
+
+    subroutine write_layout(unit, spec)
+        integer, intent(in) :: unit
+        type(kernel_emit_spec_t), intent(in) :: spec
+        character(len=3) :: role
+        integer :: g, k
+
+        do g = 1, size(spec%layout%names)
+            role = "out"
+            if (spec%layout%roles(g) == GROUP_INPUT) role = "in"
+            if (spec%layout%widths(g) == 0) then
+                write(unit, "(a,1x,a,1x,a)") "group", chars(spec%layout%names(g)), trim(role)
+            else
+                write(unit, "(a,1x,a,1x,a,1x,i0)") "group", chars(spec%layout%names(g)), &
+                    trim(role), spec%layout%widths(g)
+            end if
+        end do
+        do k = 1, size(spec%args)
+            g = spec%layout%arg_group(k)
+            if (g > 0) write(unit, "(a,1x,a,1x,a,1x,i0)") "place", chars(spec%args(k)), &
+                chars(spec%layout%names(g)), max(1, spec%layout%arg_column(k))
+        end do
+        do k = 1, size(spec%outputs)
+            g = spec%layout%output_group(k)
+            if (g > 0) write(unit, "(a,1x,a,1x,a,1x,i0)") "place", chars(spec%outputs(k)), &
+                chars(spec%layout%names(g)), max(1, spec%layout%output_column(k))
+        end do
+    end subroutine write_layout
 
     pure function precision_text(value) result(text)
         integer, intent(in) :: value

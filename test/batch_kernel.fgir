@@ -1,0 +1,39 @@
+fortgen.kernel_ir.v1
+kernel batch_kernel
+precision real64
+target fortran_cpu
+arg x
+arg y
+arg a
+out f 12
+out g 18
+out h 20
+group pts in 2
+group fg out 2
+group hv out
+place x pts 2
+place y pts 1
+place f fg 2
+place g fg 1
+place h hv 1
+node 1 symbol x
+node 2 symbol y
+node 3 symbol a
+node 4 literal 2.00000000000000000e+00
+node 5 literal 1.00000000000000000e+00
+node 6 literal -1.00000000000000000e+00
+node 7 pow 2 1 4
+node 8 add 2 5 7
+node 9 pow 2 8 6
+node 10 mul 2 1 2
+node 11 function sin 1 10
+node 12 mul 2 9 11
+node 13 literal 0.00000000000000000e+00
+node 14 function Max 2 13 1
+node 15 function Min 2 2 6
+node 16 literal 3.00000000000000000e+00
+node 17 pow 2 1 16
+node 18 add 4 14 15 17 3
+node 19 function exp 1 2
+node 20 mul 3 3 1 19
+end

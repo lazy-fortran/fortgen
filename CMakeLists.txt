@@ -32,6 +32,7 @@ target_sources(fortgen PRIVATE
     src/fortgen_string.f90
     src/fortgen_buffer.f90
     src/fortgen_layout.f90
+    src/fortgen_batch_layout.f90
     src/fortgen_banner.f90
     src/fortgen_names.f90
     src/fortgen_precision_emit.f90
@@ -316,6 +317,30 @@ if(FORTGEN_BUILD_TESTING)
     target_link_libraries(test_python_emitter PRIVATE fortgen)
     add_test(NAME python_emitter COMMAND test_python_emitter
         ${CMAKE_CURRENT_SOURCE_DIR}/test/python_kernel.fgir)
+    add_executable(test_batch_emitter test/test_batch_emitter.f90)
+    target_link_libraries(test_batch_emitter PRIVATE fortgen)
+    add_test(NAME batch_emitter COMMAND test_batch_emitter
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/batch_kernel.fgir
+        ${CMAKE_CURRENT_BINARY_DIR}/batch_kernel_roundtrip.fgir)
+    foreach(form fortran fortran-batch)
+        add_custom_command(
+            OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/batch_kernel_${form}.f90
+            COMMAND $<TARGET_FILE:fortgen-codegen> ${form}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test/batch_kernel.fgir
+                ${CMAKE_CURRENT_BINARY_DIR}/batch_kernel_${form}.f90
+            DEPENDS fortgen-codegen test/batch_kernel.fgir VERBATIM)
+    endforeach()
+    configure_file(test/test_batch_compiled.f90.in
+        ${CMAKE_CURRENT_BINARY_DIR}/test_batch_compiled.f90 COPYONLY)
+    add_executable(test_batch_compiled
+        ${CMAKE_CURRENT_BINARY_DIR}/test_batch_compiled.f90
+        ${CMAKE_CURRENT_BINARY_DIR}/batch_kernel_fortran.f90
+        ${CMAKE_CURRENT_BINARY_DIR}/batch_kernel_fortran-batch.f90)
+    if(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
+        # Bitwise equality with the scalar leaf needs the same contraction.
+        target_compile_options(test_batch_compiled PRIVATE -ffp-contract=off)
+    endif()
+    add_test(NAME batch_compiled COMMAND test_batch_compiled)
     add_executable(test_jax_emitter test/test_jax_emitter.f90)
     target_link_libraries(test_jax_emitter PRIVATE fortgen)
     add_test(NAME jax_emitter COMMAND test_jax_emitter

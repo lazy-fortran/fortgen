@@ -1,0 +1,49 @@
+program test_batch_compiled
+    !! The emitted batch kernel against independent real128 formulas, and
+    !! bitwise against the scalar leaf emitted from the same IR.
+    use, intrinsic :: iso_fortran_env, only: real64, real128
+    implicit none
+    integer, parameter :: n = 65
+    integer :: i
+    real(real64) :: pts(n, 2), fg(n, 2), hv(n), a, f, g, h, x, y
+    real(real128) :: xr, yr, ar, want(3), got(3), tolerance
+    interface
+        subroutine batch_kernel_batch(batch_n, pts, fg, hv, a)
+            import real64
+            integer, intent(in) :: batch_n
+            real(real64), intent(in) :: pts(batch_n, 2), a
+            real(real64), intent(out) :: fg(batch_n, 2), hv(batch_n)
+        end subroutine batch_kernel_batch
+        subroutine batch_kernel(x, y, a, f, g, h)
+            import real64
+            real(real64), intent(in) :: x, y, a
+            real(real64), intent(out) :: f, g, h
+        end subroutine batch_kernel
+    end interface
+
+    a = 0.625_real64
+    do i = 1, n
+        pts(i, 2) = real(i - 33, real64)/8.0_real64
+        pts(i, 1) = real(50 - i, real64)/16.0_real64
+    end do
+    call batch_kernel_batch(n, pts, fg, hv, a)
+    tolerance = 32.0_real128*real(epsilon(1.0_real64), real128)
+    ar = real(a, real128)
+    do i = 1, n
+        x = pts(i, 2)
+        y = pts(i, 1)
+        xr = real(x, real128)
+        yr = real(y, real128)
+        want = [sin(xr*yr)/(1.0_real128 + xr*xr), &
+            max(0.0_real128, xr) + min(yr, -1.0_real128) + xr**3 + ar, ar*xr*exp(yr)]
+        got = real([fg(i, 2), fg(i, 1), hv(i)], real128)
+        if (any(abs(got - want) > tolerance*max(1.0_real128, abs(want)))) then
+            print *, "point", i, got, want
+            error stop "batch value mismatch"
+        end if
+        call batch_kernel(x, y, a, f, g, h)
+        if (f /= fg(i, 2) .or. g /= fg(i, 1) .or. h /= hv(i)) error stop &
+            "batch differs from the scalar leaf"
+    end do
+    print *, "batch kernel: 65 points match real128 and the scalar leaf"
+end program test_batch_compiled

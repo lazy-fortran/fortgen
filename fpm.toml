@@ -61,6 +61,11 @@ source-dir = "test"
 main = "test_python_emitter.f90"
 
 [[test]]
+name = "test_batch_emitter"
+source-dir = "test"
+main = "test_batch_emitter.f90"
+
+[[test]]
 name = "test_jax_emitter"
 source-dir = "test"
 main = "test_jax_emitter.f90"
@@ -99,6 +104,10 @@ main = "test_tile_kernel.f90"
 implicit-external = false
 implicit-typing = false
 source-form = "free"
+
+[[extra.fo.inputs]]
+path = "test/batch_kernel.fgir"
+role = "test-fixture"
 
 [[extra.fo.inputs]]
 path = "test/python_kernel.fgir"
