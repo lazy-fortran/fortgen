@@ -67,7 +67,7 @@ CUDA is opt-in; device tests require an explicit `CMAKE_CUDA_ARCHITECTURES`.
 
 ```sh
 fortgen-codegen fortran test/reciprocal_kernel.fgir reciprocal.f90
-fortgen-codegen cuda|cuda-batch|metal|python|jax INPUT [OUTPUT]
+fortgen-codegen fortran-batch|cuda|cuda-batch|metal|python|jax|jax-batch INPUT [OUTPUT]
 fortgen-tile x86_64_avx2_fma 8 6 4 0 dgemm_tile dgemm_tile.c
 ```
 
@@ -76,12 +76,19 @@ reference formulas. The `jax` backend emits a `jax.numpy` function with binary64
 enabled, which `jax.jit`, `jax.vmap` and `jax.grad` accept; its value test is
 skipped where JAX is not installed.
 
+A kernel IR file with a [batch layout](spec/kernel-ir-v1.md#batch-layouts)
+groups its arguments and outputs into arrays with one row per point. The
+`fortran-batch`, `cuda-batch` and `jax-batch` backends then emit a loop over
+the points with the kernel body inside it, one CUDA thread per point, or a
+`jax.vmap` of the leaf.
+
 ## Modules
 
 | Module | Provides |
 |---|---|
 | `fortgen_buffer` | `buffer_t`: append-oriented text accumulation |
 | `fortgen_layout` | line continuation and indentation |
+| `fortgen_batch_layout` | grouped arrays and uniform arguments of a batch kernel |
 | `fortgen_banner` | provenance headers for generated files |
 | `fortgen_kernel_ir` | scalar computation DAG |
 | `fortgen_ir_text` | kernel IR serialisation |

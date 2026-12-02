@@ -55,6 +55,41 @@ emitted source, and a reader that predates the name refuses the file (with
 `wrong arity for function` or `unsupported function`) instead of misreading
 it.
 
+## Batch layouts
+
+Optional `group` and `place` records, after the `arg` and `out` records, lay a
+kernel out over a batch of points:
+
+```text
+group pts in 2
+group fg out 2
+group hv out
+place x pts 2
+place y pts 1
+place f fg 2
+place g fg 1
+place h hv 1
+```
+
+`group NAME in|out WIDTH` declares an array `NAME(n, WIDTH)` with one row per
+point, and `group NAME in|out` a rank-one array `NAME(n)`. `place NAME GROUP
+COLUMN` puts an argument or output in a column. An argument in no group is
+uniform: one scalar for the whole batch. Every output is placed, and every
+column of an output group holds exactly one output. A group name differs from
+the other group names and from the uniform arguments. A reader that predates
+these records refuses the file.
+
+| Backend | Batch entry point |
+|---|---|
+| Fortran (`fortran-batch`) | `name_batch(batch_n, groups..., uniforms...)` passes the group columns to an internal procedure with one rank-one dummy per argument and output, whose loop evaluates the kernel body in place |
+| CUDA (`cuda-batch`) | one thread per point; column `c` of a group at `group[(c - 1)*batch_n + i]` |
+| JAX (`jax-batch`) | `name_batch(input groups..., uniforms...)` maps the leaf over the rows with `jax.vmap` and returns the output groups |
+
+The Fortran loop contains no call, so its speed does not depend on the
+compiler inlining a large leaf. Distinct dummies may not alias, so the
+compiler vectorises the loop without runtime overlap checks between columns,
+which a loop over the columns of one rank-two array would need.
+
 ## Selections
 
 A `function` node named `select_lt`, `select_le`, `select_eq` or `select_ne`
