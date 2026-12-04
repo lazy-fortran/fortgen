@@ -1,5 +1,5 @@
 module fortgen_expr_ir
-    ! Exact mathematical interchange, separate from floating Kernel IR.
+    !! Exact mathematical interchange, separate from floating Kernel IR.
     use fortgen_string, only: str_t, str, chars
     implicit none
     private

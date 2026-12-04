@@ -1,24 +1,24 @@
 module fortgen_string
-    ! Strings for FortGen: a value type and an append buffer.
-    !
-    ! Fortran's fixed-length CHARACTER is the wrong tool for a symbolic library.
-    ! Expressions have no length bound, so a fixed buffer is either too small or
-    ! mostly padding, and padding forces TRIM at every use. TRIM is not merely
-    ! noise: it hides the difference between a string that ends in spaces and one
-    ! that was padded, and it copies. FortGen therefore uses deferred-length
-    ! allocatable character throughout, wrapped in str_t so strings can live in
-    ! arrays and derived types.
-    !
-    ! There is no TRIM anywhere above this module, and no fixed-length character
-    ! variable outside the two integer/real formatting helpers below, where the
-    ! standard gives no alternative. Those helpers slice by the written length
-    ! and hand back an exact-length result, so padding never escapes.
-    !
-    ! strbuf_t exists because building generated code by repeated
-    !     s = s // more
-    ! is quadratic: every concatenation reallocates and copies the whole string.
-    ! A kernel with thousands of statements makes that the dominant cost. The
-    ! buffer grows geometrically and copies once, at the end.
+    !! Strings for FortGen: a value type and an append buffer.
+    !!
+    !! Fortran's fixed-length CHARACTER is the wrong tool for a symbolic library.
+    !! Expressions have no length bound, so a fixed buffer is either too small or
+    !! mostly padding, and padding forces TRIM at every use. TRIM is not merely
+    !! noise: it hides the difference between a string that ends in spaces and one
+    !! that was padded, and it copies. FortGen therefore uses deferred-length
+    !! allocatable character throughout, wrapped in str_t so strings can live in
+    !! arrays and derived types.
+    !!
+    !! There is no TRIM anywhere above this module, and no fixed-length character
+    !! variable outside the two integer/real formatting helpers below, where the
+    !! standard gives no alternative. Those helpers slice by the written length
+    !! and hand back an exact-length result, so padding never escapes.
+    !!
+    !! strbuf_t exists because building generated code by repeated
+    !!     s = s // more
+    !! is quadratic: every concatenation reallocates and copies the whole string.
+    !! A kernel with thousands of statements makes that the dominant cost. The
+    !! buffer grows geometrically and copies once, at the end.
     use, intrinsic :: iso_fortran_env, only: int32, int64, real64
     implicit none
     private

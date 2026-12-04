@@ -1,40 +1,40 @@
 module fortgen_tile_kernel
-    ! Register-tile kernels for packed dense products: acc = A B^T for packed
-    ! panels A(mr, k) and B(nr, k), both stored contiguously per step of k,
-    ! and acc(mr, nr) column-major. This is the inner kernel of a GEMM in the
-    ! GotoBLAS/BLIS design; the caller packs, blocks for the caches and adds
-    ! acc to C.
-    !
-    ! A tile specification is emitted as assembly for one instruction set,
-    ! wrapped in a C translation unit as a top-level asm block that is
-    ! compiled only on its architecture; every C compiler our builds use (gcc,
-    ! clang, emscripten, icx, nvc) accepts it. There is no Fortran fallback:
-    ! measured against the assembly it lost up to 45 % (NEON, wide tiles),
-    ! and an architecture without an emitter is a build error, not a slow
-    ! path. The kernels hold the tile in vector registers, broadcast B, load
-    ! A with one instruction per vector and unroll k.
-    !
-    ! C prototypes of the emitted kernels: the tile alone, or added to C in
-    ! place (update_c), C column-major with leading dimension ldc; the caller
-    ! folds alpha into a packed operand and applies beta before the product:
-    !     void name(int64_t k, const double *a, const double *b, double *acc);
-    !     void name(int64_t k, const double *a, const double *b, double *c, int64_t ldc);
-    ! With a_strided, A is read unpacked from a column-major matrix:
-    !     void name(int64_t k, const double *a, int64_t lda, const double *b,
-    !               double *c_or_acc, int64_t ldc);
-    ! With b_strided, B is read unpacked from a column-major matrix:
-    !     void name(int64_t k, const double *a, const double *b, int64_t ldb,
-    !               double *c_or_acc, int64_t ldc);
-    ! With trsm (x86_64 AVX2), the kernel of a triangular solve: R = C - A B^T,
-    ! then R := inv(T) R with T(mr, mr) lower triangular, column-major, its
-    ! diagonal stored inverted and zeros above it; R is stored to C and its
-    ! transpose to the packed panel pb(nr, mr):
-    !     void name(int64_t k, const double *a, const double *b, double *c,
-    !               int64_t ldc, const double *t, double *pb);
-    ! aarch64_amx targets the matrix coprocessor of Apple M1 to M3: the tile
-    ! lives in its Z registers instead of vector registers (see amx_body).
-    ! wasm32_simd128 is WebAssembly with 128-bit SIMD, for browsers and node
-    ! (see wasm_body).
+    !! Register-tile kernels for packed dense products: acc = A B^T for packed
+    !! panels A(mr, k) and B(nr, k), both stored contiguously per step of k,
+    !! and acc(mr, nr) column-major. This is the inner kernel of a GEMM in the
+    !! GotoBLAS/BLIS design; the caller packs, blocks for the caches and adds
+    !! acc to C.
+    !!
+    !! A tile specification is emitted as assembly for one instruction set,
+    !! wrapped in a C translation unit as a top-level asm block that is
+    !! compiled only on its architecture; every C compiler our builds use (gcc,
+    !! clang, emscripten, icx, nvc) accepts it. There is no Fortran fallback:
+    !! measured against the assembly it lost up to 45 % (NEON, wide tiles),
+    !! and an architecture without an emitter is a build error, not a slow
+    !! path. The kernels hold the tile in vector registers, broadcast B, load
+    !! A with one instruction per vector and unroll k.
+    !!
+    !! C prototypes of the emitted kernels: the tile alone, or added to C in
+    !! place (update_c), C column-major with leading dimension ldc; the caller
+    !! folds alpha into a packed operand and applies beta before the product:
+    !!     void name(int64_t k, const double *a, const double *b, double *acc);
+    !!     void name(int64_t k, const double *a, const double *b, double *c, int64_t ldc);
+    !! With a_strided, A is read unpacked from a column-major matrix:
+    !!     void name(int64_t k, const double *a, int64_t lda, const double *b,
+    !!               double *c_or_acc, int64_t ldc);
+    !! With b_strided, B is read unpacked from a column-major matrix:
+    !!     void name(int64_t k, const double *a, const double *b, int64_t ldb,
+    !!               double *c_or_acc, int64_t ldc);
+    !! With trsm (x86_64 AVX2), the kernel of a triangular solve: R = C - A B^T,
+    !! then R := inv(T) R with T(mr, mr) lower triangular, column-major, its
+    !! diagonal stored inverted and zeros above it; R is stored to C and its
+    !! transpose to the packed panel pb(nr, mr):
+    !!     void name(int64_t k, const double *a, const double *b, double *c,
+    !!               int64_t ldc, const double *t, double *pb);
+    !! aarch64_amx targets the matrix coprocessor of Apple M1 to M3: the tile
+    !! lives in its Z registers instead of vector registers (see amx_body).
+    !! wasm32_simd128 is WebAssembly with 128-bit SIMD, for browsers and node
+    !! (see wasm_body).
     implicit none
     private
 

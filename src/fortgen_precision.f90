@@ -1,5 +1,5 @@
 module fortgen_precision
-    ! Precision choices for generated scalar kernels.
+    !! Precision choices for generated scalar kernels.
     implicit none
     private
 

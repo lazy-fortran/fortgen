@@ -1,6 +1,6 @@
 # Contributing
 
-Keep changes small and preserve the public contracts in [spec/](spec/).
+Keep changes small and preserve the public contracts in [docs/user/reference/](docs/user/reference/).
 Behavior changes need an independent numerical or semantic oracle, including
 invalid inputs and relevant boundary cases. Generated source changes must
 retain their generator and reproducible inputs.

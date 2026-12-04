@@ -1,21 +1,20 @@
-# FortGen scalar kernel IR v1
+title: Kernel IR v1
 
 `fortgen.kernel_ir.v1` is the stable interchange between symbolic frontends
-and FortGen's scalar Fortran, CUDA and Python backends. It deliberately represents a
-computation rather than a computer-algebra system.
+and the fortgen backends. It represents a computation, not computer algebra.
 
 ## In-memory contract
 
 A kernel is a topologically ordered DAG. Each node has:
 
 - an operation: `literal`, `symbol`, `constant`, `add`, `mul`, `pow`,
-  or `function`;
-- a contiguous operand slice containing 1-based indices of earlier nodes;
-- a binary64 literal value when the operation is `literal`;
-- a canonical name for symbols, constants, and functions.
+  or `function`,
+- a contiguous operand slice containing 1-based indices of earlier nodes,
+- a binary64 literal value when the operation is `literal`,
+- a canonical name for symbols, constants and functions.
 
 The kernel also carries an ordered list of output roots. Frontends own symbolic
-algebra and assumptions; FortGen owns only lowering/source generation.
+algebra and assumptions. FortGen owns only lowering/source generation.
 
 Canonical constants in v1 are `pi` and `e`. Canonical function names use the
 FortSym/SymPy-compatible lowercase vocabulary, with `Min`/`Max` retained for
@@ -23,7 +22,7 @@ n-ary extrema.
 
 ## Text interchange
 
-The text form is whitespace-separated and intentionally trivial to parse:
+The text form is line-oriented and whitespace-separated:
 
 ```text
 fortgen.kernel_ir.v1
@@ -82,7 +81,7 @@ these records refuses the file.
 | Backend | Batch entry point |
 |---|---|
 | Fortran (`fortran-batch`) | `name_batch(batch_n, groups..., uniforms...)` passes the group columns to an internal procedure with one rank-one dummy per argument and output, whose loop evaluates the kernel body in place |
-| CUDA (`cuda-batch`) | one thread per point; column `c` of a group at `group[(c - 1)*batch_n + i]` |
+| CUDA (`cuda-batch`) | one thread per point. Column `c` of a group at `group[(c - 1)*batch_n + i]` |
 | JAX (`jax-batch`) | `name_batch(input groups..., uniforms...)` maps the leaf over the rows with `jax.vmap` and returns the output groups |
 
 The Fortran loop contains no call, so its speed does not depend on the
@@ -103,7 +102,7 @@ takes four operands `l r a b` and has the value of `a` where `l < r`,
 | Fortran | `merge(a, b, l < r)` |
 | CUDA | `((l < r) ? a : b)` |
 | Python | `numpy.where(l < r, a, b)` |
-| Metal | refused; not verified on a device |
+| Metal | refused. Not verified on a device |
 
 The comparison is the IEEE comparison of the working precision: with a NaN
 operand `select_ne` yields `a` and the other three yield `b`, and `-0` equals
@@ -118,14 +117,14 @@ beside a selection.
 ## Extrema
 
 `Min` and `Max` (also `min`, `max`) take two or more operands. Fortran emits
-the n-ary intrinsic; CUDA nests `fmin`/`fmax` (`fminf`/`fmaxf` in real32),
+the n-ary intrinsic. CUDA nests `fmin`/`fmax` (`fminf`/`fmaxf` in real32),
 NumPy `minimum`/`maximum` and Metal `metal::min`/`metal::max` from left to
-right. The backends agree for operands that are not NaN; the result for a NaN
+right. The backends agree for operands that are not NaN. The result for a NaN
 operand and the sign of a zero chosen between `-0` and `+0` are not part of
 the contract.
 
 Constants are `pi` and `e`. The Python backend also accepts the imaginary unit
-`i`, emitted as `1j`; the Fortran and CUDA backends refuse it, since their
+`i`, emitted as `1j`. The Fortran and CUDA backends refuse it, since their
 leaves are real.
 
 ## Python backend
@@ -137,7 +136,7 @@ significant digits, so Python parses them to the same binary64 values. Integer
 exponents outside the small-power expansion print as integer `**` operands.
 Arithmetic broadcasts over NumPy arrays. Functions and `pi`/`e` use
 `numpy` ufuncs (`numpy.arcsin`, `numpy.maximum`, ...), imported inside the
-function only when used; functions without a NumPy ufunc (`erf`, `gamma`,
+function only when used. Functions without a NumPy ufunc (`erf`, `gamma`,
 Bessel and elliptic functions) are refused, as are Python keywords and `numpy`
 as names. An optional docstring is emitted when it contains no quote,
 backslash or control character other than newline. Python scalars follow
@@ -146,7 +145,7 @@ gives a complex result, where NumPy arrays give NaN.
 
 ## Frontend rule
 
-Adapters must be deliberately thin. A SymPy adapter may translate a SymPy AST
+Adapters are thin. A SymPy adapter may translate a SymPy AST
 into this IR, but it must not silently reimplement simplification or
 differentiation. A FortSym adapter similarly lowers an already-established
 `expr_t` DAG. This keeps the IR a neutral boundary and makes differential
@@ -154,7 +153,7 @@ testing meaningful.
 
 ## Small integer powers
 
-The existing `small_power_limit` source policy expands exact literal integer
+The `small_power_limit` policy expands exact literal integer
 powers of magnitude at most its limit (default three). Zero disables this
 expansion. Negative powers multiply typed reciprocals, so an overflowing
 positive denominator power does not erase a representable reciprocal result.
@@ -163,9 +162,9 @@ the limit retain the target's general power operation.
 
 This is floating-point source shaping, not faithful rounding of a complete
 rational expression. In particular, `a * x**(-1)` remains multiply-after-
-reciprocal; it is not fused to `a / x`. The intermediate reciprocal can overflow
+reciprocal. It is not fused to `a / x`. The intermediate reciprocal can overflow
 although a complete quotient would be finite. Consumers retain their arithmetic
-range/error contract. Mathematical negative powers require a nonzero base;
+range/error contract. Mathematical negative powers require a nonzero base.
 IEEE zero/infinity/NaN classifications and signed zeros are checked separately
 without making a finite mathematical claim at a pole. Rigorous enclosure
 emission has its own runtime contract and is not changed by this policy.
