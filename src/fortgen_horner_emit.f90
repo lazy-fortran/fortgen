@@ -86,6 +86,8 @@ contains
         end do
     end function
 
+    !> Fortran, OpenACC, CUDA or Metal leaf that evaluates the tensor-product
+    !> polynomial of `spec` and its requested partial derivatives at one point.
     function emit_horner_kernel(spec, ok, message) result(source)
         type(horner_kernel_spec_t), intent(in) :: spec
         logical, intent(out) :: ok

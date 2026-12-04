@@ -1,6 +1,6 @@
 name = "fortgen"
 version = "0.2.0"
-description = "Shared target-neutral kernel IR and Fortran/CUDA/Python code generation for lazy-fortran"
+description = "Fortran, CUDA and JAX kernels generated from one scalar kernel IR"
 author = "krystophny"
 license = "MIT"
 
@@ -19,6 +19,16 @@ main = "fortgen_codegen.f90"
 name = "fortgen-tile"
 source-dir = "app"
 main = "fortgen_tile.f90"
+
+[[example]]
+name = "doc_kernels"
+source-dir = "example"
+main = "doc_kernels.f90"
+
+[[example]]
+name = "emit_gauss"
+source-dir = "example"
+main = "emit_gauss.f90"
 
 [[test]]
 name = "test_fortgen"
@@ -120,3 +130,22 @@ role = "test-fixture"
 [[extra.fo.inputs]]
 path = "test/select_kernel.fgir"
 role = "test-fixture"
+
+[extra.fdoc]
+project = "fortgen"
+summary = "Fortran, CUDA and JAX kernels generated from one scalar kernel IR"
+project_github = "https://github.com/lazy-fortran/fortgen"
+license = "MIT"
+src_dir = ["./src"]
+page_dir = "./docs"
+output_dir = "./build/doc"
+front_page_file = "README.md"
+display = ["public"]
+source = false
+graph = true
+search = true
+sort = "alpha"
+md_extensions = ["markdown.extensions.toc"]
+
+[extra.fo.doc]
+examples = ["doc_kernels", "emit_gauss"]

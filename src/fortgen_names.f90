@@ -1,5 +1,5 @@
 module fortgen_names
-    ! Shared spelling rules for source emitters that target Fortran.
+    !! Shared spelling rules for source emitters that target Fortran.
     use fortgen_string, only: str_t, str, chars
     implicit none
     private

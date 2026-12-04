@@ -1,29 +1,33 @@
 module fortgen_storage
-    !! Portable IEEE binary16/bfloat16 storage; arithmetic stays fp32/fp64.
+    !! Portable IEEE binary16 and bfloat16 storage. Arithmetic stays fp32 or fp64.
     !! Round directly from binary64, nearest with ties to even (no double round).
     use, intrinsic :: iso_fortran_env, only: int16, int32, int64, real64
     implicit none
     private
     public :: pack_fp16, unpack_fp16, pack_bf16, unpack_bf16
 contains
+    !> IEEE binary16 encoding of `x`, rounded to nearest with ties to even.
     elemental function pack_fp16(x) result(bits)
         real(real64), intent(in) :: x
         integer(int16) :: bits
         bits = pack16(x, 5, 10)
     end function
 
+    !> bfloat16 encoding of `x`, rounded to nearest with ties to even.
     elemental function pack_bf16(x) result(bits)
         real(real64), intent(in) :: x
         integer(int16) :: bits
         bits = pack16(x, 8, 7)
     end function
 
+    !> Value of an IEEE binary16 encoding.
     elemental function unpack_fp16(bits) result(x)
         integer(int16), intent(in) :: bits
         real(real64) :: x
         x = unpack16(bits, 5, 10)
     end function
 
+    !> Value of a bfloat16 encoding.
     elemental function unpack_bf16(bits) result(x)
         integer(int16), intent(in) :: bits
         real(real64) :: x

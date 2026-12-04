@@ -1,4 +1,4 @@
-# Tensor-product kernel schedules
+title: Tensor-product kernel schedules
 
 `fortgen_tensor_emit` emits a complete cell apply around a scalar Kernel IR v1
 leaf. This is a schedule extension, with no change to the scalar interchange
@@ -57,7 +57,7 @@ flags. For the largest binary64 case scratch is about 640 KiB per active call.
 
 Binary32 contractions use compensated products and sums, carrying a binary32
 low part between stages. The CPU splits IEEE binary32 significands into 12-bit
-parts with integer masks, avoiding splitter overflow; CUDA uses native `fmaf`
+parts with integer masks, avoiding splitter overflow. CUDA uses native `fmaf`
 product residuals. All floating arithmetic and correction storage remain binary32. Binary64 uses a balanced reduction tree. Do not enable
 reassociation/fast-math if relying on these roundoff properties. They are not
 certified error bounds, and cancellation still affects relative accuracy.
@@ -125,19 +125,18 @@ that share it. It needs no scalar leaf.
 `radial_mixed(d)` the value, the gradient and the second derivatives with an
 index along variable 1, and `multi_indices(orders)` an explicit list. A set is
 held in the output order below and can be narrowed with `of_order(m)`,
-`touching(axes)` and `without(alpha)`; FortSym's symbolic jets read the same
+`touching(axes)` and `without(alpha)`. FortSym's symbolic jets read the same
 type. Invalid input returns empty source, `ok=.false.` and a diagnostic.
 
 `coefficient_type` and `compute_type` use the scalar IR's `TYPE_REAL32` and
 `TYPE_REAL64` constants and default to `TYPE_REAL64`. Coefficients may use either
-storage type; computation requires `TYPE_REAL64`, except on Metal, which has
+storage type. Computation requires `TYPE_REAL64`, except on Metal, which has
 no binary64 type and requires `TYPE_REAL32` for both. Narrow coefficients
 are explicitly widened on load, while coordinates, every jet accumulator and
 all outputs stay binary64. Unsupported combinations return empty source before
 emission. Quantizing coefficient storage is the caller's responsibility and
-changes the polynomial; widening cannot recover the discarded information.
-Coordinate units and derivative scales are unchanged. The default schedule and
-generated source are unchanged.
+changes the polynomial. Widening cannot recover the discarded information.
+Coordinate units and derivative scales are unchanged.
 
 ```fortran
 source = emit_horner_kernel(spec, ok, message)
@@ -152,7 +151,7 @@ The CUDA leaf is an `extern "C" __device__` function with pointer arguments
 in the same order, `c[iq + nq*(k1 + (n1+1)*(k2 + (n2+1)*k3))]`, and output
 `m` at `d<m>y[slot + n_m*iq]`. The Metal leaf is an `inline` binary32 function
 with the CUDA layout, `device const float*` coefficients and `thread float*`
-outputs, and calls `metal::fma`; the including source provides
+outputs, and calls `metal::fma`. The including source provides
 `<metal_stdlib>`.
 
 The schedule is nested Horner with direction 1 innermost. Each direction
@@ -175,7 +174,7 @@ on the device under `FORTGEN_BUILD_CUDA_TESTING`.
 `fortgen_lagrange_emit` emits tensor-product Lagrange interpolation at one
 point from nodal values on a uniform stencil, with the optional gradient, for
 `d = 1..3` variables and `nq` quantities that share the point. Horner kernels
-take monomial coefficients; these take the values at the stencil nodes, as
+take monomial coefficients. These take the values at the stencil nodes, as
 uniform-mesh field and profile lookups store them.
 
 `lagrange_kernel_spec_t` holds `name`, `dimension` (1..3), `points(1:3)`
@@ -191,7 +190,7 @@ source = emit_lagrange_kernel(spec, ok, message)
 The emitted leaf is the pure subroutine
 `NAME([nq,] f, t1[, t2, t3], h1[, h2, h3], y[, dy])` with `f(nq, n1[, n2, n3])`,
 quantity index fastest. `t_j` is the point in mesh steps from the first
-stencil node, so the nodes sit at `t_j = 0..n_j-1`; `h_j` is the reciprocal
+stencil node, so the nodes sit at `t_j = 0..n_j-1`. `h_j` is the reciprocal
 mesh step and scales only the gradient. `y(nq)` is the value and `dy(d, nq)`
 the gradient with respect to the physical coordinates. The OpenACC leaf adds
 `!$acc routine seq`.
@@ -200,7 +199,7 @@ The weights of each direction are straight-line prefix and suffix products of
 `t - k` and their derivatives, with the integer node denominators folded into
 constants, so no division depends on the point. The nodal block is contracted
 one direction at a time, carrying the value and one derivative channel per
-direction; for a cubic stencil in three variables this is about half the cost
+direction. For a cubic stencil in three variables this is about half the cost
 of a hand-written closed-form evaluation that forms all node products.
 
 `test_lagrange` compares 10 kernels (one to three variables, 2 to 10 nodes,

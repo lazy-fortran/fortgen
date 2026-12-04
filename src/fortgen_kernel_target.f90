@@ -1,8 +1,8 @@
 module fortgen_kernel_target
-    ! Stable target identities shared by the kernel emitters.
-    !
-    ! The integer values are part of the evidence-manifest contract. New
-    ! targets must be appended rather than renumbering existing identities.
+    !! Stable target identities shared by the kernel emitters.
+    !!
+    !! The integer values are stable: a new target gets a new value, and
+    !! existing values are never renumbered.
     implicit none
     private
 

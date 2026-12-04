@@ -1,6 +1,6 @@
 module fortgen_kernel_emit
-    !! Emit scalar Fortran and CUDA leaves and Python functions from the
-    !! shared FortGen kernel IR.
+    !! Fortran, CUDA, Metal, Python and JAX source of one kernel IR, as a leaf
+    !! function for one point or as a batch over many points.
     use, intrinsic :: iso_fortran_env, only: real32, real64
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     use fortgen_kernel_ir, only: kernel_ir_t, kernel_ir_node_t, IR_LITERAL, &
@@ -91,6 +91,8 @@ module fortgen_kernel_emit
 
 contains
 
+    !> Fortran subroutine `NAME(args..., outputs...)` for one point. On failure
+    !> `ok` is false, `message` says why and the source is empty.
     function emit_fortran_kernel_ir(ir, spec, ok, message) result(source)
         type(kernel_ir_t), intent(in) :: ir
         type(kernel_emit_spec_t), intent(in) :: spec
@@ -122,6 +124,8 @@ contains
             emitted_names, changed_names)
     end function emit_fortran_kernel_ir
 
+    !> CUDA `extern "C" __device__` function for one point, with the outputs
+    !> as pointers. On failure `ok` is false and `message` says why.
     function emit_cuda_device_ir(ir, spec, ok, message) result(source)
         type(kernel_ir_t), intent(in) :: ir
         type(kernel_emit_spec_t), intent(in) :: spec
@@ -143,7 +147,8 @@ contains
         source = emit_source(prepared, spec, BACKEND_CUDA)
     end function emit_cuda_device_ir
 
-    !> Metal has no binary64 type; refuse unsupported precision explicitly.
+    !> Metal function for one point. Metal has no binary64 type, so a kernel
+    !> with real64 arithmetic is refused.
     function emit_metal_device_ir(ir, spec, ok, message) result(source)
         type(kernel_ir_t), intent(in) :: ir
         type(kernel_emit_spec_t), intent(in) :: spec

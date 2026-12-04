@@ -58,6 +58,8 @@ contains
         ok = .true.
     end subroutine
 
+    !> Fortran module `NAME_module` with the cell apply `NAME(nc,u,b,db,coef,y)`
+    !> around the scalar leaf `ir`. On failure `ok` is false and the source is empty.
     function emit_tensor_fortran(ir, leaf, t, ok, message) result(source)
         type(kernel_ir_t), intent(in) :: ir
         type(kernel_emit_spec_t), intent(in) :: leaf
@@ -278,6 +280,8 @@ contains
             call copy_cpu(b, 'a_low(l,j)', 'z_low(l,j)', total)
     end subroutine stage_cpu
 
+    !> CUDA `__global__` cell apply around the scalar leaf `ir`, one block per
+    !> cell. On failure `ok` is false and the source is empty.
     function emit_tensor_cuda(ir, leaf, t, ok, message) result(source)
         type(kernel_ir_t), intent(in) :: ir
         type(kernel_emit_spec_t), intent(in) :: leaf

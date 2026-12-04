@@ -19,6 +19,8 @@ module fortgen_ir_text
 
 contains
 
+    !> Read a kernel IR text file into `ir` and the names, precision, target and
+    !> batch layout into `spec`. On failure `ok` is false and `message` says why.
     subroutine read_kernel_ir_file(path, ir, spec, ok, message)
         character(*), intent(in) :: path
         type(kernel_ir_t), intent(inout) :: ir
@@ -348,6 +350,8 @@ contains
         ok = .true.
     end subroutine read_kernel_ir_file
 
+    !> Write `ir` and `spec` as a kernel IR text file. On failure `ok` is false,
+    !> `message` says why and an existing file is left unchanged.
     subroutine write_kernel_ir_file(path, ir, spec, ok, message)
         character(*), intent(in) :: path
         type(kernel_ir_t), intent(in) :: ir

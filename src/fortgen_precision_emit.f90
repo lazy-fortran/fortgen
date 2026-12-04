@@ -1,5 +1,6 @@
 module fortgen_precision_emit
-    !! One IR, four CPU variants. Half formats are storage, never fake kinds.
+    !! Four CPU variants of one kernel: fp64 and fp32 arithmetic, and fp16 and
+    !! bf16 storage around fp32 or fp64 arithmetic.
     use fortgen_kernel_ir, only: kernel_ir_t
     use fortgen_kernel_emit, only: kernel_emit_spec_t, emit_fortran_kernel_ir, &
         PRECISION_REAL32, PRECISION_REAL64, TARGET_FORTRAN_CPU, TARGET_DEFAULT
@@ -11,6 +12,10 @@ module fortgen_precision_emit
     private
     public :: emit_cpu_precision_variants
 contains
+    !> Fortran variants `NAME_fp64`, `NAME_fp32`, `NAME_fp16` and `NAME_bf16`
+    !> of one kernel. `compute` is the arithmetic of the half-storage variants,
+    !> `PRECISION_REAL32` (default) or `PRECISION_REAL64`. On failure `ok` is
+    !> false and the source is empty.
     function emit_cpu_precision_variants(ir, spec, ok, message, compute) result(source)
         type(kernel_ir_t), intent(in) :: ir
         type(kernel_emit_spec_t), intent(in) :: spec
