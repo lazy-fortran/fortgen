@@ -9,7 +9,7 @@ module fortgen_kernel_emit
         IR_SUB, IR_SHL, IR_SHR, IR_BITAND, IR_BITOR, IR_LT, IR_LE, IR_EQ, &
         IR_NE, IR_GE, IR_GT, IR_AND, IR_OR, IR_NOT, IR_SELECT, IR_CAST, &
         IR_MULHI, IR_DIV, kernel_ir_is_typed, kernel_ir_validate_types
-    use fortgen_string, only: str_t, strbuf_t, str, chars
+    use fortgen_string, only: str_t, strbuf_t, str, chars, shortest_decimal
     use fortgen_functions, only: fortran_function_supported, &
         fortran_function_arity_ok, fortran_function_uses_special, &
         fortran_function_spelling, select_function
@@ -2415,70 +2415,6 @@ contains
         end do
     end function unwrap
 
-    !> Shortest decimal that reads back as `value`, and with `single` also
-    !> rounds to the same binary32 number as the 17-digit form, so a kernel
-    !> computes bit for bit what it computed with 17 digits. 2.0, 0.125,
-    !> 1.0e-10 and 0.30000000000000004 rather than 2.0000000000000000E+000.
-    function decimal_text(value, single) result(text)
-        real(dp), intent(in) :: value
-        logical, intent(in) :: single
-        character(:), allocatable :: text
-        character(len=48) :: buffer, form
-        character(:), allocatable :: mantissa, digits, sign
-        real(dp) :: back
-        real(real32) :: back32, reference32
-        integer :: d, e, mark
-
-        write (buffer, '(es25.16e3)') value
-        if (.not. ieee_is_finite(value)) then
-            text = trim(adjustl(buffer))
-            return
-        end if
-        read (buffer, *) reference32
-        do d = 0, 16
-            write (form, '(a,i0,a,i0,a)') '(es', d + 12, '.', d, 'e3)'
-            write (buffer, form) value
-            read (buffer, *) back
-            if (back /= value) cycle
-            if (single) then
-                read (buffer, *) back32
-                if (back32 /= reference32) cycle
-            end if
-            exit
-        end do
-        buffer = adjustl(buffer)
-        sign = ""
-        if (buffer(1:1) == "-") then
-            sign = "-"
-            buffer = buffer(2:)
-        end if
-        mark = index(buffer, "E")
-        read (buffer(mark + 1:), *) e
-        mantissa = buffer(:mark - 1)
-        digits = mantissa(1:1)//mantissa(3:)
-        do while (len(digits) > 1)
-            if (digits(len(digits):) /= "0") exit
-            digits = digits(:len(digits) - 1)
-        end do
-        if (e >= 0 .and. e < 16) then
-            if (len(digits) <= e + 1) then
-                text = digits//repeat("0", e + 1 - len(digits))//".0"
-            else
-                text = digits(:e + 1)//"."//digits(e + 2:)
-            end if
-        else if (e < 0 .and. e > -5) then
-            text = "0."//repeat("0", -e - 1)//digits
-        else
-            text = digits(1:1)//"."
-            if (len(digits) > 1) then
-                text = text//digits(2:)
-            else
-                text = text//"0"
-            end if
-            text = text//"e"//chars(str(e))
-        end if
-        text = sign//text
-    end function decimal_text
 
     function literal_text(value, backend, precision) result(text)
         real(dp), intent(in) :: value
@@ -2486,7 +2422,7 @@ contains
         integer, intent(in) :: precision
         character(:), allocatable :: text
 
-        text = decimal_text(value, precision /= PRECISION_REAL64)
+        text = shortest_decimal(value, precision /= PRECISION_REAL64)
         if (backend == BACKEND_FORTRAN) then
             if (precision == PRECISION_REAL32 .or. precision == PRECISION_MIXED) then
                 text = text//"_real32"

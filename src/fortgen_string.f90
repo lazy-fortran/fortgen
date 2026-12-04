@@ -19,12 +19,13 @@ module fortgen_string
     !! is quadratic: every concatenation reallocates and copies the whole string.
     !! A kernel with thousands of statements makes that the dominant cost. The
     !! buffer grows geometrically and copies once, at the end.
-    use, intrinsic :: iso_fortran_env, only: int32, int64, real64
+    use, intrinsic :: iso_fortran_env, only: int32, int64, real32, real64
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     implicit none
     private
 
     public :: str_t, strbuf_t
-    public :: str, chars, len_str, compare_str
+    public :: str, chars, len_str, compare_str, shortest_decimal
     public :: operator(//), operator(==), operator(/=)
     public :: assignment(=)
 
@@ -445,5 +446,71 @@ contains
         class(strbuf_t), intent(inout) :: self
         self%length = 0
     end subroutine buf_reset
+
+    !> Shortest decimal that reads back as `value`, and with `single` also
+    !> rounds to the same binary32 number as the 17-digit form, so a kernel
+    !> computes bit for bit what it computed with 17 digits. 2.0, 0.125,
+    !> 1.0e-10 and 0.30000000000000004 rather than 2.0000000000000000E+000.
+    function shortest_decimal(value, single) result(text)
+        real(real64), intent(in) :: value
+        logical, intent(in) :: single
+        character(:), allocatable :: text
+        character(len=48) :: buffer, form
+        character(:), allocatable :: mantissa, digits, sign
+        real(real64) :: back
+        real(real32) :: back32, reference32
+        integer :: d, e, mark
+
+        write (buffer, '(es25.16e3)') value
+        if (.not. ieee_is_finite(value)) then
+            text = trim(adjustl(buffer))
+            return
+        end if
+        read (buffer, *) reference32
+        do d = 0, 16
+            write (form, '(a,i0,a,i0,a)') '(es', d + 12, '.', d, 'e3)'
+            write (buffer, form) value
+            read (buffer, *) back
+            if (back /= value) cycle
+            if (single) then
+                read (buffer, *) back32
+                if (back32 /= reference32) cycle
+            end if
+            exit
+        end do
+        buffer = adjustl(buffer)
+        sign = ""
+        if (buffer(1:1) == "-") then
+            sign = "-"
+            buffer = buffer(2:)
+        end if
+        mark = index(buffer, "E")
+        read (buffer(mark + 1:), *) e
+        mantissa = buffer(:mark - 1)
+        digits = mantissa(1:1)//mantissa(3:)
+        do while (len(digits) > 1)
+            if (digits(len(digits):) /= "0") exit
+            digits = digits(:len(digits) - 1)
+        end do
+        if (e >= 0 .and. e < 16) then
+            if (len(digits) <= e + 1) then
+                text = digits//repeat("0", e + 1 - len(digits))//".0"
+            else
+                text = digits(:e + 1)//"."//digits(e + 2:)
+            end if
+        else if (e < 0 .and. e > -5) then
+            text = "0."//repeat("0", -e - 1)//digits
+        else
+            text = digits(1:1)//"."
+            if (len(digits) > 1) then
+                text = text//digits(2:)
+            else
+                text = text//"0"
+            end if
+            write (form, "(i0)") e
+            text = text//"e"//trim(form)
+        end if
+        text = sign//text
+    end function shortest_decimal
 
 end module fortgen_string
