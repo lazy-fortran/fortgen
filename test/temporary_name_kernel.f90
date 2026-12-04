@@ -25,15 +25,15 @@ subroutine temporary_name_kernel_large(x, y, value)
     real(real64) :: ttttttttttttttttttttttttttttttttttttttttttx_p_y, &
         ttttttttttttttttttttttttttttttttttttttttttx_y, &
         ttttttttttttttttttttttttttttttttttttttttttx_sq_p_y_sq_p_two_x_y, &
-        tttttttttttttttttttttttttttttttttttttttttttotal
+        ttttttttttttttttttttttttttttttttttttttttttvalue_total
 
     ttttttttttttttttttttttttttttttttttttttttttx_p_y = x + y
     ttttttttttttttttttttttttttttttttttttttttttx_y = x * y
     ttttttttttttttttttttttttttttttttttttttttttx_sq_p_y_sq_p_two_x_y = (x * x) + (y * &
         y) + (ttttttttttttttttttttttttttttttttttttttttttx_y * 2.0_real64)
-    tttttttttttttttttttttttttttttttttttttttttttotal = &
+    ttttttttttttttttttttttttttttttttttttttttttvalue_total = &
         ttttttttttttttttttttttttttttttttttttttttttx_sq_p_y_sq_p_two_x_y + &
         ttttttttttttttttttttttttttttttttttttttttttx_p_y
-    value = tttttttttttttttttttttttttttttttttttttttttttotal
+    value = ttttttttttttttttttttttttttttttttttttttttttvalue_total
 end subroutine temporary_name_kernel_large
 

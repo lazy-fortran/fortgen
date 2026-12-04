@@ -11,8 +11,8 @@ subroutine reciprocal_kernel(x, dx, seed, value, square, cube, tangent, adjoint)
         neg_seed_inv_x_sq
 
     inv_x = 1.0_real64 / x
-    inv_x_sq = (1.0_real64 / x) * (1.0_real64 / x)
-    inv_x_cube = (1.0_real64 / x) * (1.0_real64 / x) * (1.0_real64 / x)
+    inv_x_sq = inv_x * inv_x
+    inv_x_cube = inv_x * inv_x * inv_x
     neg_inv_x_sq = (-1.0_real64) * inv_x_sq
     neg_dx_inv_x_sq = dx * neg_inv_x_sq
     neg_seed_inv_x_sq = seed * neg_inv_x_sq

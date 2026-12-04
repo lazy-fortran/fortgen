@@ -26,7 +26,7 @@ module fortgen_kernel_emit
     use fortgen_names, only: valid_fortran_name, same_fortran_name, map_fortran_names
     use fortgen_mnemonic, only: name_pool_t, mnemonic_reserved_words, mnemonic_token, &
         mnemonic_number, mnemonic_join, mnemonic_product, mnemonic_sum, mnemonic_power, &
-        mnemonic_call, mnemonic_binary, mnemonic_choice
+        mnemonic_call, mnemonic_binary, mnemonic_choice, mnemonic_owned
     use fortgen_buffer, only: buffer_t
     use fortgen_layout, only: wrap_fortran_source
     use fortgen_batch_layout, only: batch_layout_t, GROUP_INPUT, GROUP_OUTPUT, &
@@ -64,6 +64,12 @@ module fortgen_kernel_emit
         integer :: small_power_limit = 3
         logical :: fold_exact_constants = .true.
         logical :: eliminate_constant_divisions = .true.
+        !> Several literal operands of one sum or product become one literal,
+        !> 2*x*0.5 becomes x, at the price of the rounding of their product.
+        logical :: combine_literals = .true.
+        !> b**(n/2) becomes sqrt(b)**n: a square root and multiplications
+        !> instead of a general power.
+        logical :: half_powers_as_sqrt = .true.
         logical :: shape_fma = .true.
     end type kernel_emission_policy_t
 
@@ -1047,7 +1053,7 @@ contains
         logical, intent(out) :: ok
         character(:), allocatable, intent(out) :: message
 
-        integer, allocatable :: mapping(:), children(:)
+        integer, allocatable :: mapping(:), children(:), sqrt_of(:), recip_of(:)
         integer :: i, k, node_count, operand_count
         integer :: base, exponent, exponent_value
         integer :: empty_operands(0), pow_operands(2)
@@ -1073,9 +1079,17 @@ contains
             return
         end if
 
+        ! A rewrite may emit up to three nodes and three operands for one
+        ! node; trim_ir_storage drops the unused room.
         allocate (mapping(input%n_nodes), source=0)
-        allocate (output%nodes(input%n_nodes))
-        allocate (output%operands(input%n_operands))
+        allocate (output%nodes(3*input%n_nodes))
+        allocate (output%operands(input%n_operands + 3*input%n_nodes))
+        ! The square root node of each base, so that b**0.5 and b**(-1.5)
+        ! share one sqrt(b).
+        allocate (sqrt_of(3*input%n_nodes), source=0)
+        ! Likewise the reciprocal 1/b, so that b**(-3) is one division and
+        ! two multiplications.
+        allocate (recip_of(3*input%n_nodes), source=0)
         allocate (output%outputs(size(input%outputs)))
         node_count = 0
         operand_count = 0
@@ -1106,7 +1120,7 @@ contains
                 end do
                 call fold_reduction(output, input%nodes(i)%operation, children, &
                     policy%fold_exact_constants, node_count, operand_count, &
-                    mapping(i), folded)
+                    mapping(i), folded, policy%combine_literals)
                 deallocate (children)
             case (IR_POW)
                 base = mapping(input%operands(input%nodes(i)%first_operand))
@@ -1134,6 +1148,67 @@ contains
                         folded = .true.
                     end if
                 end if
+                if (.not. folded .and. policy%half_powers_as_sqrt .and. &
+                    output%nodes(exponent)%operation == IR_LITERAL .and. &
+                    output%nodes(exponent)%scalar_type == TYPE_DEFAULT .and. &
+                    literal_value(output, exponent, value)) then
+                    if (2*value == aint(2*value) .and. value /= aint(value)) then
+                        if (sqrt_of(base) == 0) then
+                            call append_node(output, IR_FUNCTION, [base], 0.0_dp, &
+                                str("sqrt"), node_count, operand_count)
+                            sqrt_of(base) = node_count
+                        end if
+                        mapping(i) = sqrt_of(base)
+                        k = sqrt_of(base)
+                        exponent_value = nint(2*value)
+                        if (exponent_value < 0 .and. &
+                            exponent_value >= -max(1, policy%small_power_limit)) then
+                            ! sqrt(b)**(-n) as (1/sqrt(b))**n, one division.
+                            if (recip_of(k) == 0) then
+                                call append_literal(output, -1.0_dp, node_count, &
+                                    operand_count, base)
+                                pow_operands = [k, base]
+                                call append_node(output, IR_POW, pow_operands, 0.0_dp, &
+                                    str(""), node_count, operand_count)
+                                recip_of(k) = node_count
+                            end if
+                            mapping(i) = recip_of(k)
+                            k = recip_of(k)
+                            exponent_value = -exponent_value
+                        end if
+                        if (exponent_value /= 1) then
+                            call append_literal(output, real(exponent_value, dp), &
+                                node_count, operand_count, base)
+                            pow_operands = [k, base]
+                            call append_node(output, IR_POW, pow_operands, 0.0_dp, &
+                                str(""), node_count, operand_count)
+                            mapping(i) = node_count
+                        end if
+                        folded = .true.
+                    end if
+                end if
+                if (.not. folded .and. policy%small_power_limit > 0 .and. &
+                    literal_integer(output, exponent, exponent_value)) then
+                    if (exponent_value < -1 .and. &
+                        exponent_value >= -policy%small_power_limit .and. &
+                        .not. literal_value(output, base, value)) then
+                        if (recip_of(base) == 0) then
+                            call append_literal(output, -1.0_dp, node_count, &
+                                operand_count, k)
+                            pow_operands = [base, k]
+                            call append_node(output, IR_POW, pow_operands, 0.0_dp, &
+                                str(""), node_count, operand_count)
+                            recip_of(base) = node_count
+                        end if
+                        call append_literal(output, real(-exponent_value, dp), &
+                            node_count, operand_count, k)
+                        pow_operands = [recip_of(base), k]
+                        call append_node(output, IR_POW, pow_operands, 0.0_dp, &
+                            str(""), node_count, operand_count)
+                        mapping(i) = node_count
+                        folded = .true.
+                    end if
+                end if
                 if (.not. folded .and. policy%eliminate_constant_divisions .and. &
                     literal_integer(output, exponent, exponent_value) .and. &
                     exponent_value == -1 .and. &
@@ -1143,11 +1218,18 @@ contains
                     folded = .true.
                 end if
                 if (.not. folded) then
-                    pow_operands(1) = base
-                    pow_operands(2) = exponent
-                    call append_node(output, IR_POW, pow_operands, 0.0_dp, &
-                        str(""), node_count, operand_count)
-                    mapping(i) = node_count
+                    if (literal_equals(output, exponent, -1.0_dp) .and. &
+                        recip_of(base) /= 0) then
+                        mapping(i) = recip_of(base)
+                    else
+                        pow_operands(1) = base
+                        pow_operands(2) = exponent
+                        call append_node(output, IR_POW, pow_operands, 0.0_dp, &
+                            str(""), node_count, operand_count)
+                        mapping(i) = node_count
+                        if (literal_equals(output, exponent, -1.0_dp)) &
+                            recip_of(base) = node_count
+                    end if
                 end if
             case default
                 message = "kernel emitter: policy saw unknown IR operation"
@@ -1197,17 +1279,17 @@ contains
     end subroutine append_literal
 
     subroutine fold_reduction(ir, operation, children, enabled, node_count, &
-            operand_count, index, folded)
+            operand_count, index, folded, combine)
         type(kernel_ir_t), intent(inout) :: ir
         integer, intent(in) :: operation, children(:)
-        logical, intent(in) :: enabled
+        logical, intent(in) :: enabled, combine
         integer, intent(inout) :: node_count, operand_count
         integer, intent(out) :: index
         logical, intent(out) :: folded
 
         integer, allocatable :: retained(:)
-        integer :: k, nretained
-        real(dp) :: value
+        integer :: k, nretained, nliteral, combined
+        real(dp) :: value, part
 
         folded = .false.
         nretained = 0
@@ -1235,6 +1317,44 @@ contains
         else
             retained = children
             nretained = size(children)
+        end if
+        if (combine) then
+            nliteral = 0
+            value = merge(1.0_dp, 0.0_dp, operation == IR_MUL)
+            do k = 1, nretained
+                if (.not. literal_value(ir, retained(k), part)) cycle
+                if (ir%nodes(retained(k))%scalar_type /= TYPE_DEFAULT) cycle
+                nliteral = nliteral + 1
+                if (operation == IR_MUL) then
+                    value = value*part
+                else
+                    value = value + part
+                end if
+            end do
+            if (nliteral > 1) then
+                retained = pack(retained(1:nretained), [(.not. ( &
+                    literal_value(ir, retained(k), part) .and. &
+                    ir%nodes(retained(k))%scalar_type == TYPE_DEFAULT), &
+                    k = 1, nretained)])
+                ! A unit factor or zero addend that results disappears.
+                if (.not. ((operation == IR_MUL .and. value == 1.0_dp) .or. &
+                    (operation == IR_ADD .and. value == 0.0_dp)) .or. &
+                    size(retained) == 0) then
+                    call append_literal(ir, value, node_count, operand_count, combined)
+                    retained = [combined, retained]
+                end if
+                nretained = size(retained)
+                if (nretained == 1) then
+                    index = retained(1)
+                    folded = .true.
+                    return
+                end if
+                call append_node(ir, operation, retained, 0.0_dp, str(""), &
+                    node_count, operand_count)
+                index = node_count
+                folded = .true.
+                return
+            end if
         end if
 
         if (nretained == 0) then
@@ -1846,7 +1966,8 @@ contains
         type(str_t), allocatable :: temps(:)
         type(str_t), allocatable :: tokens(:), parts(:)
         type(name_pool_t) :: pool
-        character(:), allocatable :: stem, temp_prefix
+        character(:), allocatable :: stem, temp_prefix, owner_name
+        integer, allocatable :: owner(:)
         integer :: k, j, first, n
 
         call mnemonic_reserved_words(pool)
@@ -1874,6 +1995,20 @@ contains
                 call pool%reserve(fortran_function_spelling(chars(ir%nodes(k)%name)))
         end do
 
+        ! The one output whose computation needs each node, or -1 when
+        ! several do.
+        allocate (owner(ir%n_nodes), source=0)
+        do k = 1, size(ir%outputs)
+            call share(owner(ir%outputs(k)), k)
+        end do
+        do k = ir%n_nodes, 1, -1
+            if (owner(k) == 0) cycle
+            do j = ir%nodes(k)%first_operand, &
+                ir%nodes(k)%first_operand + ir%nodes(k)%n_operands - 1
+                call share(owner(ir%operands(j)), owner(k))
+            end do
+        end do
+
         temp_prefix = chars(spec%temp_prefix)
         allocate (temps(ir%n_nodes), tokens(ir%n_nodes))
         do k = 1, ir%n_nodes
@@ -1894,11 +2029,26 @@ contains
                 tokens(k) = str(stem)
                 cycle
             end if
+            owner_name = ""
+            if (allocated(spec%outputs) .and. owner(k) > 0) then
+                if (owner(k) <= size(spec%outputs)) owner_name = chars(spec%outputs(owner(k)))
+            end if
+            stem = mnemonic_owned(stem, owner_name)
             if (metal_reserved(temp_prefix//stem)) stem = stem//"_v"
             temps(k) = str(pool%claim(temp_prefix//stem))
             tokens(k) = str(stem)
             if (len(temp_prefix) == 0) tokens(k) = temps(k)
         end do
+    contains
+        pure subroutine share(label, by)
+            integer, intent(inout) :: label
+            integer, intent(in) :: by
+            if (label == 0) then
+                label = by
+            else if (label /= by) then
+                label = -1
+            end if
+        end subroutine share
     end function temporary_names
 
     !> Mnemonic of one node from the mnemonics of its operands.

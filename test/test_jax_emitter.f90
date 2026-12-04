@@ -43,7 +43,7 @@ program test_jax_emitter
     call require(index(text, "jnp.maximum(jnp.maximum(z, k), n)") > 0, &
         "n-ary Max is not nested")
     call require(index(text, "z ** 7") > 0, "integer power is not exact")
-    call require(index(text, "    return (i_n_p_k_iota_recip, total, "// &
+    call require(index(text, "    return (i_n_p_k_iota_g_recip, h_total, "// &
         "inv_n_p_k_iota_sq, sqrt_z_p_z_pow7)") > 0, &
         "outputs are not returned in order")
 
