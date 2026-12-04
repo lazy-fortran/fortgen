@@ -61,7 +61,7 @@ contains
         call require(index(text, "metal::sin(") > 0, "sine is not in namespace metal")
         call require(index(text, "metal::max(metal::max(x, dx), seed)") > 0, &
             "n-ary Max is not nested into binary metal::max")
-        call require(index(text, "metal::pow(") > 0, "general power is not metal::pow")
+        call require(index(text, "metal::sqrt(") > 0, "half power is not metal::sqrt")
         call require(index(text, "metal::acos(-1.0f)") > 0, &
             "pi is not a Metal constant expression")
         call require(index(text, "2.0f") > 0, "literals are not real32")

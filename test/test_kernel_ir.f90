@@ -86,6 +86,7 @@ program test_kernel_ir
     call small_power_policy()
     call literals_round_trip()
     call temporary_names_are_unique()
+    call norms_share_one_square_root()
 
     call check_long_statements_continue()
     call check_elliptic_special_use()
@@ -279,7 +280,8 @@ contains
             call require(ok, message)
             ! The emitter's public source policy must recognize exact integers,
             ! not rounded neighbors, and honor the configured magnitude limit.
-            call require((index(chars(text), "pow(") == 0) .eqv. (i <= 3), &
+            ! -0.5 is a square root, not a power.
+            call require((index(chars(text), "pow(") == 0) .eqv. (i <= 3 .or. i == 6), &
                 "small-power exactness/limit changed")
         end do
         powers%nodes(2)%value = -1.0d0
@@ -400,6 +402,63 @@ contains
         call require(index(body, "    sin_x_2 = sin(x)") > 0, &
             "temporary took the argument name sin_x")
     end subroutine temporary_names_are_unique
+
+    !> |(x, y)| and |(x, y)|**(-3): one sum of squares, one square root,
+    !> named as the norm they are, and 2*x*0.5 folded to x.
+    subroutine norms_share_one_square_root()
+        type(kernel_ir_t) :: norm
+        type(kernel_emit_spec_t) :: norm_spec
+        type(str_t) :: text
+        character(:), allocatable :: body
+
+        ! x, y, 2, x**2, y**2, x**2 + y**2, 0.5, (..)**0.5, -1.5, (..)**(-1.5),
+        ! 0.5, 2*x*0.5
+        call kernel_ir_allocate(norm, 12, 13, 3)
+        norm%nodes(1)%operation = IR_SYMBOL
+        norm%nodes(1)%name = str("x")
+        norm%nodes(2)%operation = IR_SYMBOL
+        norm%nodes(2)%name = str("y")
+        norm%nodes([3, 7, 9, 11])%operation = IR_LITERAL
+        norm%nodes([3, 7, 9, 11])%value = [2.0_real64, 0.5_real64, -1.5_real64, 0.5_real64]
+        norm%nodes([4, 5, 8, 10])%operation = IR_POW
+        norm%nodes([4, 5, 8, 10])%first_operand = [1, 3, 7, 9]
+        norm%nodes([4, 5, 8, 10])%n_operands = 2
+        norm%nodes(6)%operation = IR_ADD
+        norm%nodes(6)%first_operand = 5
+        norm%nodes(6)%n_operands = 2
+        norm%nodes(12)%operation = IR_MUL
+        norm%nodes(12)%first_operand = 11
+        norm%nodes(12)%n_operands = 3
+        norm%operands = [1, 3, 2, 3, 4, 5, 6, 7, 6, 9, 3, 1, 11]
+        norm%outputs = [8, 10, 12]
+        norm_spec%name = str("norm_leaf")
+        norm_spec%args = [str("x"), str("y")]
+        norm_spec%outputs = [str("r"), str("q"), str("s")]
+        text = emit_fortran_kernel_ir(norm, norm_spec, ok, message)
+        call require(ok, message)
+        body = chars(text)
+        call require(index(body, "norm_sq_x_y = ") > 0, "sum of squares is not a norm")
+        call require(index(body, "norm_x_y = sqrt(norm_sq_x_y)") > 0, &
+            "square root of the norm is missing")
+        call require(count_text(body, "sqrt(") == 1, "the square root is computed twice")
+        call require(index(body, "**") == 0 .and. index(body, "pow(") == 0, &
+            "a half power still calls pow")
+        call require(index(body, "s = x"//new_line("a")) > 0, "2*x*0.5 is not x")
+    end subroutine norms_share_one_square_root
+
+    integer function count_text(text, part)
+        character(*), intent(in) :: text, part
+        integer :: at, next
+
+        count_text = 0
+        at = 1
+        do
+            next = index(text(at:), part)
+            if (next == 0) return
+            count_text = count_text + 1
+            at = at + next + len(part) - 1
+        end do
+    end function count_text
 
     subroutine require(condition, why)
         logical, intent(in) :: condition
