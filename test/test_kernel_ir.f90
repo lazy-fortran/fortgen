@@ -1,8 +1,9 @@
 program test_kernel_ir
+    use, intrinsic :: iso_fortran_env, only: real32, real64
     use fortgen_kernel_ir, only: kernel_ir_t, kernel_ir_allocate, &
-        IR_LITERAL, IR_SYMBOL, IR_ADD, IR_POW, IR_FUNCTION
+        IR_LITERAL, IR_SYMBOL, IR_ADD, IR_MUL, IR_POW, IR_FUNCTION
     use fortgen_kernel_emit, only: kernel_emit_spec_t, emit_fortran_kernel_ir, &
-        emit_cuda_device_ir, TARGET_FORTRAN_CPU, TARGET_CUDA
+        emit_cuda_device_ir, TARGET_FORTRAN_CPU, TARGET_CUDA, PRECISION_REAL32
     use fortgen_ir_text, only: write_kernel_ir_file, read_kernel_ir_file
     use fortgen_string, only: str, str_t, chars
     implicit none
@@ -83,6 +84,8 @@ program test_kernel_ir
 
     call delete_file("fortgen-test.fgir")
     call small_power_policy()
+    call literals_round_trip()
+    call temporary_names_are_unique()
 
     call check_long_statements_continue()
     call check_elliptic_special_use()
@@ -285,6 +288,118 @@ contains
         call require(ok, message)
         call require(index(chars(text), "pow(") > 0, "disabled policy expanded reciprocal")
     end subroutine small_power_policy
+
+    !> A literal is the shortest decimal that reads back as the same binary64
+    !> value; in a real32 kernel it also rounds to the same binary32 value as
+    !> the 17-digit form. The short forms are those of IEEE shortest
+    !> round-trip printing.
+    subroutine literals_round_trip()
+        character(len=*), parameter :: shortest(9) = [character(len=24) :: &
+            "0.1", "2.0", "0.125", "1.0e23", "0.30000000000000004", &
+            "5.0e-324", "1.7976931348623157e308", "0.3333333333333333", "-2.5"]
+        real(real64) :: values(9), value, back
+        real(real32) :: back32, want32
+        character(len=40) :: full
+        character(:), allocatable :: text
+        integer :: k, precision_kind
+
+        values = [0.1_real64, 2.0_real64, 0.125_real64, 1.0e23_real64, &
+            0.1_real64 + 0.2_real64, 0.0_real64, huge(1.0_real64), &
+            1.0_real64/3.0_real64, -2.5_real64]
+        values(6) = nearest(0.0_real64, 1.0_real64)
+        do k = 1, size(values)
+            text = emitted_literal(values(k), .false.)
+            call require(text == trim(shortest(k)), "literal is not shortest: "//text)
+        end do
+        call random_seed(put=[(97*k + 11, k=1, 64)])
+        do k = 1, 4000
+            call random_number(value)
+            value = (value - 0.5_real64)*10.0_real64**(mod(k, 41) - 20)
+            do precision_kind = 1, 2
+                text = emitted_literal(value, precision_kind == 2)
+                call require(len(text) <= 24, "literal is longer than 17 digits")
+                read (text, *) back
+                if (precision_kind == 1) then
+                    call require(back == value, "literal does not read back: "//text)
+                else
+                    read (text, *) back32
+                    write (full, "(es25.16e3)") value
+                    read (full, *) want32
+                    call require(back32 == want32, "real32 literal rounds elsewhere: "//text)
+                end if
+            end do
+        end do
+    end subroutine literals_round_trip
+
+    !> Text of the literal in `value = <literal>` without kind or parentheses.
+    function emitted_literal(value, single) result(text)
+        real(real64), intent(in) :: value
+        logical, intent(in) :: single
+        character(:), allocatable :: text
+        type(kernel_ir_t) :: constant
+        type(kernel_emit_spec_t) :: constant_spec
+        type(str_t) :: source
+        integer :: first, last
+
+        call kernel_ir_allocate(constant, 1, 0, 1)
+        constant%nodes(1)%operation = IR_LITERAL
+        constant%nodes(1)%value = value
+        constant%outputs = [1]
+        constant_spec%name = str("constant_leaf")
+        constant_spec%args = [str("x")]
+        constant_spec%outputs = [str("value")]
+        if (single) constant_spec%precision = PRECISION_REAL32
+        source = emit_fortran_kernel_ir(constant, constant_spec, ok, message)
+        call require(ok, message)
+        text = chars(source)
+        first = index(text, "    value = ") + len("    value = ")
+        last = first + index(text(first:), "_real") - 2
+        text = text(first:last)
+        if (text(1:1) == "(") text = text(2:)
+    end function emitted_literal
+
+    !> Two nodes x*y and a node sin(x) next to an argument sin_x get distinct
+    !> names, and the argument keeps its own.
+    subroutine temporary_names_are_unique()
+        type(kernel_ir_t) :: twice
+        type(kernel_emit_spec_t) :: twice_spec
+        type(str_t) :: text
+        character(:), allocatable :: body
+
+        call kernel_ir_allocate(twice, 7, 8, 3)
+        twice%nodes(1)%operation = IR_SYMBOL
+        twice%nodes(1)%name = str("x")
+        twice%nodes(2)%operation = IR_SYMBOL
+        twice%nodes(2)%name = str("y")
+        twice%nodes(3)%operation = IR_SYMBOL
+        twice%nodes(3)%name = str("sin_x")
+        twice%nodes(4)%operation = IR_MUL
+        twice%nodes(4)%first_operand = 1
+        twice%nodes(4)%n_operands = 2
+        twice%nodes(5)%operation = IR_MUL
+        twice%nodes(5)%first_operand = 3
+        twice%nodes(5)%n_operands = 2
+        twice%nodes(6)%operation = IR_FUNCTION
+        twice%nodes(6)%name = str("sin")
+        twice%nodes(6)%first_operand = 5
+        twice%nodes(6)%n_operands = 1
+        twice%nodes(7)%operation = IR_ADD
+        twice%nodes(7)%first_operand = 6
+        twice%nodes(7)%n_operands = 3
+        twice%operands = [1, 2, 1, 2, 1, 3, 4, 5]
+        twice%outputs = [4, 6, 7]
+        twice_spec%name = str("names_leaf")
+        twice_spec%args = [str("x"), str("y"), str("sin_x")]
+        twice_spec%outputs = [str("a"), str("b"), str("c")]
+        twice_spec%policy%shape_fma = .false.
+        text = emit_fortran_kernel_ir(twice, twice_spec, ok, message)
+        call require(ok, message)
+        body = chars(text)
+        call require(index(body, "real(real64) :: x_y, x_y_2, sin_x_2, sin_x_p_x_y_p_x_y_2") &
+            > 0, "temporary names are not unique mnemonics")
+        call require(index(body, "    sin_x_2 = sin(x)") > 0, &
+            "temporary took the argument name sin_x")
+    end subroutine temporary_names_are_unique
 
     subroutine require(condition, why)
         logical, intent(in) :: condition
