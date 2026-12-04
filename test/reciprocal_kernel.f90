@@ -7,19 +7,19 @@ subroutine reciprocal_kernel(x, dx, seed, value, square, cube, tangent, adjoint)
     implicit none
     real(real64), intent(in) :: x, dx, seed
     real(real64), intent(out) :: value, square, cube, tangent, adjoint
-    real(real64) :: t5, t7, t9, t10, t11, t12
+    real(real64) :: inv_x, inv_x_sq, inv_x_cube, neg_inv_x_sq, neg_dx_inv_x_sq, &
+        neg_seed_inv_x_sq
 
-    t5 = ((1.0000000000000000E+000_real64 / x))
-    t7 = ((1.0000000000000000E+000_real64 / x) * (1.0000000000000000E+000_real64 / x))
-    t9 = ((1.0000000000000000E+000_real64 / x) * (1.0000000000000000E+000_real64 / x) &
-        * (1.0000000000000000E+000_real64 / x))
-    t10 = ((-1.0000000000000000E+000_real64) * t7)
-    t11 = (dx * t10)
-    t12 = (seed * t10)
-    value = t5
-    square = t7
-    cube = t9
-    tangent = t11
-    adjoint = t12
+    inv_x = 1.0_real64 / x
+    inv_x_sq = (1.0_real64 / x) * (1.0_real64 / x)
+    inv_x_cube = (1.0_real64 / x) * (1.0_real64 / x) * (1.0_real64 / x)
+    neg_inv_x_sq = (-1.0_real64) * inv_x_sq
+    neg_dx_inv_x_sq = dx * neg_inv_x_sq
+    neg_seed_inv_x_sq = seed * neg_inv_x_sq
+    value = inv_x
+    square = inv_x_sq
+    cube = inv_x_cube
+    tangent = neg_dx_inv_x_sq
+    adjoint = neg_seed_inv_x_sq
 end subroutine reciprocal_kernel
 

@@ -192,13 +192,25 @@ contains
         end if
     end function
 
-    function acc_name(j, a1, a2, a3) result(s)
+    !> Jet entry q_a of level j, spelled by its derivative: q, q_x, q_xx in
+    !> one direction, and q2_x1x2 for d^2/(dx1 dx2) on level 2 of several.
+    function acc_name(p, j, a1, a2, a3) result(s)
+        type(plan_t), intent(in) :: p
         integer, intent(in) :: j, a1, a2, a3
         character(:), allocatable :: s
+        integer :: a(MAX_DIMENSION), i
 
-        s = 's'//num(j)//'_'//num(a1)
-        if (j >= 2) s = s//num(a2)
-        if (j >= 3) s = s//num(a3)
+        a = [a1, a2, a3]
+        if (p%d == 1) then
+            s = 'q'
+            if (a1 > 0) s = s//'_'//repeat('x', a1)
+            return
+        end if
+        s = 'q'//num(j)
+        if (any(a > 0)) s = s//'_'
+        do i = 1, MAX_DIMENSION
+            s = s//repeat('x'//num(i), a(i))
+        end do
     end function
 
     function num(i) result(s)
@@ -313,16 +325,16 @@ contains
                         end select
                         if (min(b1, b2, b3) >= 0) then
                             first_live = p%live(b1, b2, b3, j)
-                            first = acc_name(j, b1, b2, b3)
+                            first = acc_name(p, j, b1, b2, b3)
                         else if (j == 1) then
                             first_live = .true.
                             first = coeff_ref(p, k)
                         else
                             first_live = p%live(a1, a2, a3, j - 1)
-                            first = acc_name(j - 1, a1, a2, a3)
+                            first = acc_name(p, j - 1, a1, a2, a3)
                         end if
                         self_live = p%live(a1, a2, a3, j)
-                        lhs = acc_name(j, a1, a2, a3)
+                        lhs = acc_name(p, j, a1, a2, a3)
                         if (self_live .and. first_live) then
                             call horner_step(p, b, lhs, first, xname(p, j))
                         else if (self_live) then
@@ -368,7 +380,7 @@ contains
                         slot = slot + 1
                         target = output_ref(p, m, slot, nm)
                         if (p%live(a1, a2, a3, p%d)) then
-                            value = acc_name(p%d, a1, a2, a3)
+                            value = acc_name(p, p%d, a1, a2, a3)
                             scale = factorial(a1)*factorial(a2)*factorial(a3)
                             if (scale /= 1) then
                                 if (p%metal) then
@@ -457,7 +469,7 @@ contains
                     do a3 = 0, p%amax(3)
                         if (.not. p%ever(a1, a2, a3, j)) cycle
                         if (len(names) > 0) names = names//', '
-                        names = names//acc_name(j, a1, a2, a3)
+                        names = names//acc_name(p, j, a1, a2, a3)
                     end do
                 end do
             end do

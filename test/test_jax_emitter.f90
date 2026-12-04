@@ -42,8 +42,9 @@ program test_jax_emitter
     call require(index(text, "jnp.arctan2(z, k)") > 0, "missing arctan2")
     call require(index(text, "jnp.maximum(jnp.maximum(z, k), n)") > 0, &
         "n-ary Max is not nested")
-    call require(index(text, " ** 7)") > 0, "integer power is not exact")
-    call require(index(text, "    return (t15, t26, t28, t33)") > 0, &
+    call require(index(text, "z ** 7") > 0, "integer power is not exact")
+    call require(index(text, "    return (i_n_p_k_iota_recip, total, "// &
+        "inv_n_p_k_iota_sq, sqrt_z_p_z_pow7)") > 0, &
         "outputs are not returned in order")
 
     changed = spec

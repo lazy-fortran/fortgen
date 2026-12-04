@@ -28,11 +28,10 @@ program test_select_emitter
 
     source = emit_fortran_kernel_ir(ir, spec, ok, message)
     call require(ok, message)
-    call require(index(chars(source), "merge(x, 1.0000000000000000E+000_real64, "// &
-        "x /= 0.0000000000000000E+000_real64)") > 0, "Fortran select_ne spelling")
-    call require(index(chars(source), "merge(t11, t12, x < y)") > 0, &
+    call require(index(chars(source), "merge(x, 1.0_real64, x /= 0.0_real64)") > 0, "Fortran select_ne spelling")
+    call require(index(chars(source), "merge(x_y, x_p_y, x < y)") > 0, &
         "Fortran select_lt spelling")
-    call require(index(chars(source), "merge(t11, t12, x <= y)") > 0, &
+    call require(index(chars(source), "merge(x_y, x_p_y, x <= y)") > 0, &
         "Fortran select_le spelling")
     call require(index(chars(source), "x == y)") > 0, "Fortran select_eq spelling")
 
@@ -49,17 +48,17 @@ program test_select_emitter
 
     source = emit_cuda_device_ir(ir, spec, ok, message)
     call require(ok, message)
-    call require(index(chars(source), "((x < y) ? t11 : t12)") > 0, &
+    call require(index(chars(source), "(x < y) ? x_y : x_p_y") > 0, &
         "CUDA select_lt spelling")
-    call require(index(chars(source), "((x <= y) ? t11 : t12)") > 0, &
+    call require(index(chars(source), "(x <= y) ? x_y : x_p_y") > 0, &
         "CUDA select_le spelling")
-    call require(index(chars(source), "((x == y) ? ") > 0, &
+    call require(index(chars(source), "(x == y) ? ") > 0, &
         "CUDA select_eq spelling")
-    call require(index(chars(source), "((x != 0.0000000000000000E+000) ? ") > 0, &
+    call require(index(chars(source), "(x != 0.0) ? ") > 0, &
         "CUDA select_ne spelling")
-    call require(index(chars(source), "fmin(fmin(x, y), 2.5000000000000000E-001)") > 0, &
+    call require(index(chars(source), "fmin(fmin(x, y), 0.25)") > 0, &
         "CUDA n-ary Min is not nested fmin")
-    call require(index(chars(source), "fmax(fmax(x, y), 2.5000000000000000E-001)") > 0, &
+    call require(index(chars(source), "fmax(fmax(x, y), 0.25)") > 0, &
         "CUDA n-ary Max is not nested fmax")
     source = emit_cuda_batch_ir(ir, spec, ok, message)
     call require(ok, message)
@@ -80,9 +79,9 @@ program test_select_emitter
 
     source = emit_python_kernel_ir(ir, spec, ok, message)
     call require(ok, message)
-    call require(index(chars(source), "numpy.where(x < y, t11, t12)") > 0, &
+    call require(index(chars(source), "numpy.where(x < y, x_y, x_p_y)") > 0, &
         "Python select_lt spelling")
-    call require(index(chars(source), "numpy.where(x <= y, t11, t12)") > 0, &
+    call require(index(chars(source), "numpy.where(x <= y, x_y, x_p_y)") > 0, &
         "Python select_le spelling")
     call require(index(chars(source), "numpy.where(x == y, ") > 0, &
         "Python select_eq spelling")

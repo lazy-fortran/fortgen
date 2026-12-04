@@ -150,7 +150,6 @@ contains
         allocate(spec%args(n_args))
         allocate(spec%outputs(n_outputs))
         spec%name = str(trim(kernel_name))
-        spec%temp_prefix = str("t")
         spec%target = parsed_target
         spec%precision = parsed_precision
         spec%producer = str("fortgen")

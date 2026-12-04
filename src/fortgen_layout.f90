@@ -15,6 +15,7 @@ module fortgen_layout
     private
 
     public :: put_wrapped, indent_of, DEFAULT_LINE_LIMIT, wrap_fortran_source
+    public :: rename_identifiers, indent_fortran_blocks, indent_c_blocks
 
     !! The standard allows 132 columns. Stopping well short leaves room for
     !! indentation and the trailing ampersand, and keeps generated code
@@ -186,5 +187,142 @@ contains
             s = s//"    "
         end do
     end function indent_of
+
+    !> `text` with every identifier from(k) replaced by to(k), except `keep`.
+    !> Numbers, quoted strings and members after `.` or `%` stay as they are.
+    function rename_identifiers(text, from, to, keep) result(out)
+        character(*), intent(in) :: text, from(:), to(:)
+        character(*), intent(in), optional :: keep
+        character(:), allocatable :: out
+        integer :: i, start, k
+        character :: c, quote
+
+        out = ''
+        i = 1
+        do while (i <= len(text))
+            c = text(i:i)
+            if (c == '"' .or. c == "'") then
+                quote = c
+                start = i
+                i = i + 1
+                do while (i <= len(text))
+                    if (text(i:i) == quote) exit
+                    i = i + 1
+                end do
+                out = out//text(start:min(i, len(text)))
+                i = i + 1
+            else if (is_word(c) .and. .not. is_digit(c)) then
+                start = i
+                do while (i <= len(text))
+                    if (.not. is_word(text(i:i))) exit
+                    i = i + 1
+                end do
+                if (start > 1) then
+                    if (text(start - 1:start - 1) == '.' .or. &
+                        text(start - 1:start - 1) == '%') then
+                        out = out//text(start:i - 1)
+                        cycle
+                    end if
+                end if
+                do k = 1, size(from)
+                    if (text(start:i - 1) == trim(from(k))) exit
+                end do
+                if (present(keep)) then
+                    if (text(start:i - 1) == keep) k = size(from) + 1
+                end if
+                if (k <= size(from)) then
+                    out = out//trim(to(k))
+                else
+                    out = out//text(start:i - 1)
+                end if
+            else if (is_digit(c)) then
+                start = i
+                do while (i <= len(text))
+                    if (.not. (is_word(text(i:i)) .or. text(i:i) == '.')) exit
+                    i = i + 1
+                end do
+                out = out//text(start:i - 1)
+            else
+                out = out//c
+                i = i + 1
+            end if
+        end do
+    end function rename_identifiers
+
+    !> Fortran blocks indented by four spaces per level, module body excepted.
+    !> Each line is one statement, without continuation.
+    function indent_fortran_blocks(text) result(out)
+        character(*), intent(in) :: text
+        character(:), allocatable :: out, line
+        integer :: first, last, depth, level
+
+        out = ''
+        depth = 0
+        first = 1
+        do while (first <= len(text))
+            last = index(text(first:), new_line('a'))
+            if (last == 0) last = len(text) - first + 2
+            line = trim(adjustl(text(first:first + last - 2)))
+            first = first + last
+            level = depth
+            if (starts(line, 'end do') .or. starts(line, 'end if') .or. &
+                starts(line, 'end subroutine')) then
+                depth = depth - 1
+                level = depth
+            else if (starts(line, 'else')) then
+                level = depth - 1
+            end if
+            out = out//repeat(' ', 4*max(level, 0))//line//new_line('a')
+            if (starts(line, 'do ') .or. (index(line, 'subroutine ') > 0 .and. &
+                .not. starts(line, 'end') .and. .not. starts(line, '!')) .or. &
+                (starts(line, 'if (') .and. ends(line, 'then'))) depth = depth + 1
+        end do
+    end function indent_fortran_blocks
+
+    !> C blocks indented by four spaces per open brace.
+    function indent_c_blocks(text) result(out)
+        character(*), intent(in) :: text
+        character(:), allocatable :: out, line
+        integer :: first, last, depth, level, k
+
+        out = ''
+        depth = 0
+        first = 1
+        do while (first <= len(text))
+            last = index(text(first:), new_line('a'))
+            if (last == 0) last = len(text) - first + 2
+            line = trim(adjustl(text(first:first + last - 2)))
+            first = first + last
+            level = depth
+            if (starts(line, '}')) level = depth - 1
+            out = out//repeat(' ', 4*max(level, 0))//line//new_line('a')
+            do k = 1, len(line)
+                if (line(k:k) == '{') depth = depth + 1
+                if (line(k:k) == '}') depth = depth - 1
+            end do
+        end do
+    end function indent_c_blocks
+
+    pure logical function starts(line, word)
+        character(*), intent(in) :: line, word
+        starts = index(line, word) == 1
+    end function starts
+
+    pure logical function ends(line, word)
+        character(*), intent(in) :: line, word
+        ends = len(line) >= len(word)
+        if (ends) ends = line(len(line) - len(word) + 1:) == word
+    end function ends
+
+    pure logical function is_word(c)
+        character, intent(in) :: c
+        is_word = (c >= 'a' .and. c <= 'z') .or. (c >= 'A' .and. c <= 'Z') .or. &
+            is_digit(c) .or. c == '_'
+    end function is_word
+
+    pure logical function is_digit(c)
+        character, intent(in) :: c
+        is_digit = c >= '0' .and. c <= '9'
+    end function is_digit
 
 end module fortgen_layout

@@ -53,7 +53,6 @@ program test_kernel_ir
     spec%name = str("demo_kernel")
     spec%args = [str("x"), str("y")]
     spec%outputs = [str("result")]
-    spec%temp_prefix = str("t")
     spec%target = TARGET_FORTRAN_CPU
     spec%producer = str("fortgen")
     spec%generator = str("test_kernel_ir")
@@ -118,7 +117,6 @@ contains
         lp_spec%name = str("log_piece_leaf")
         lp_spec%args = [str("q")]
         lp_spec%outputs = [str("a2"), str("b2")]
-        lp_spec%temp_prefix = str("t")
         lp_spec%target = TARGET_FORTRAN_CPU
         lp_spec%producer = str("fortgen")
         lp_spec%generator = str("test_kernel_ir")
@@ -170,7 +168,6 @@ contains
         ell_spec%name = str("elliptic_leaf")
         ell_spec%args = [str("m")]
         ell_spec%outputs = [str("k_value"), str("e_value")]
-        ell_spec%temp_prefix = str("t")
         ell_spec%target = TARGET_FORTRAN_CPU
         ell_spec%producer = str("fortgen")
         ell_spec%generator = str("test_kernel_ir")
@@ -216,7 +213,6 @@ contains
         wide%outputs(1) = n + 1
         wide_spec%name = str("wide_sum_kernel")
         wide_spec%outputs = [str("total")]
-        wide_spec%temp_prefix = str("t")
         wide_spec%target = TARGET_FORTRAN_CPU
         wide_spec%producer = str("fortgen")
         wide_spec%generator = str("test_kernel_ir")

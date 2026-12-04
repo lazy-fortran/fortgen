@@ -12,7 +12,7 @@ module fortgen_lagrange_emit
     !! weight products per node.
     use fortgen_string, only: str_t, str, chars
     use fortgen_buffer, only: buffer_t
-    use fortgen_layout, only: wrap_fortran_source
+    use fortgen_layout, only: wrap_fortran_source, rename_identifiers, indent_fortran_blocks
     use fortgen_names, only: valid_fortran_name
     use fortgen_kernel_target, only: TARGET_FORTRAN_CPU, TARGET_FORTRAN_OPENACC
     implicit none
@@ -36,6 +36,19 @@ module fortgen_lagrange_emit
         integer :: target = TARGET_FORTRAN_CPU
     end type
 
+    ! Weights w = p*s/denominator from the prefix products p and suffix
+    ! products s of each direction, and the partial contractions over
+    ! direction 1 (v) and directions 1-2 (g), spelled out.
+    character(len=*), parameter :: WORK_FROM(23) = [character(len=3) :: &
+        'w1', 'w2', 'w3', 'p1', 'p2', 'p3', 's1', 's2', 's3', &
+        'dw1', 'dw2', 'dw3', 'dp1', 'dp2', 'dp3', 'ds1', 'ds2', 'ds3', &
+        'v', 'vx', 'g', 'gx', 'gy']
+    character(len=*), parameter :: WORK_TO(23) = [character(len=11) :: &
+        'weight1', 'weight2', 'weight3', 'before1', 'before2', 'before3', &
+        'after1', 'after2', 'after3', 'dweight1', 'dweight2', 'dweight3', &
+        'dbefore1', 'dbefore2', 'dbefore3', 'dafter1', 'dafter2', 'dafter3', &
+        'sum1', 'sum1_x1', 'sum2', 'sum2_x1', 'sum2_x2']
+
 contains
 
     !> Fortran source of the kernel, or empty source with ok = .false. and a
@@ -55,7 +68,8 @@ contains
         call check(spec, ok, message)
         if (.not. ok) return
         call emit_fortran(spec, b)
-        source = str(wrap_fortran_source(b%str()))
+        source = str(wrap_fortran_source(indent_fortran_blocks(rename_identifiers( &
+            b%str(), WORK_FROM, WORK_TO, chars(spec%name)))))
     end function
 
     subroutine check(spec, ok, message)
