@@ -61,8 +61,9 @@ program test_batch_emitter
     call require(index(text, "real(real64), intent(in) :: x(batch_n)") > 0 .and. &
         index(text, "real(real64), intent(in) :: a" // new_line("a")) > 0, &
         "column procedure dummies")
-    call require(index(text, "(x(batch_i) * y(batch_i))") > 0, "x and y are not read per point")
-    call require(index(text, "f(batch_i) = t12") > 0 .and. index(text, "h(batch_i) = t20") > 0, &
+    call require(index(text, "x(batch_i) * y(batch_i)") > 0, "x and y are not read per point")
+    call require(index(text, "f(batch_i) = inv_one_p_x_sq_sin_x_y") > 0 .and. &
+        index(text, "h(batch_i) = a_x_exp_y") > 0, &
         "outputs are not stored per point")
     call require(index(text, "call ", back=.true.) < index(text, "do batch_i"), &
         "the batch loop calls a procedure")

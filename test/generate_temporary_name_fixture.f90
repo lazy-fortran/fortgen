@@ -46,27 +46,28 @@ program generate_temporary_name_fixture
     spec%outputs = [str("value")]
     spec%name = str("temporary_name_kernel")
 
-    ! Prefix63 plus the first compound node suffix is an invalid64-character
-    ! Fortran identifier, even though the prefix itself is legal.
-    spec%temp_prefix = str(repeat("t", 63))
+    ! The prefix goes in front of the mnemonic: 59 characters and x_p_y make
+    ! an invalid 64-character Fortran identifier, though the prefix is legal.
+    spec%temp_prefix = str(repeat("t", 59))
     source = emit_fortran_kernel_ir(small, spec, ok, message)
-    if (ok) error stop "accepted overlength one-digit temporary identifier"
+    if (ok) error stop "accepted overlength temporary identifier"
     if (len(chars(source)) /= 0) error stop "failed emission returned source"
-    ! The boundary changes when node numbers gain a second decimal digit.
-    spec%temp_prefix = str(repeat("t", 62))
+    ! The longest name of the large kernel is x_sq_p_y_sq_p_two_x_y.
+    spec%temp_prefix = str(repeat("t", 43))
     source = emit_fortran_kernel_ir(large, spec, ok, message)
-    if (ok) error stop "accepted overlength two-digit temporary identifier"
+    if (ok) error stop "accepted overlength mnemonic temporary identifier"
 
     call get_command_argument(1, path)
     if (len_trim(path) == 0) error stop "missing generated fixture path"
     open(newunit=unit, file=trim(path), status="replace", action="write")
+    spec%temp_prefix = str(repeat("t", 58))
     source = emit_fortran_kernel_ir(small, spec, ok, message)
-    if (.not. ok) error stop "rejected valid63-character one-digit temporary"
+    if (.not. ok) error stop "rejected valid 63-character temporary"
     write(unit, "(a)") chars(source)
     spec%name = str("temporary_name_kernel_large")
-    spec%temp_prefix = str(repeat("t", 61))
+    spec%temp_prefix = str(repeat("t", 42))
     source = emit_fortran_kernel_ir(large, spec, ok, message)
-    if (.not. ok) error stop "rejected valid63-character two-digit temporary"
+    if (.not. ok) error stop "rejected valid 63-character mnemonic temporary"
     write(unit, "(a)") chars(source)
     close(unit)
 

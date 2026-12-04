@@ -26,7 +26,7 @@ def main():
     codegen, fixture = sys.argv[1:3]
     source = subprocess.run([codegen, "python", fixture], check=True,
                             capture_output=True, text=True).stdout
-    assert "1j" in source and "** 7)" in source, source
+    assert "1j" in source and "z ** 7" in source, source
     namespace = {}
     exec(compile(source, "python_kernel.py", "exec"), namespace)
     kernel = namespace["python_kernel"]

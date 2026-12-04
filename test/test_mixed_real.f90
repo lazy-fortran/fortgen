@@ -186,11 +186,14 @@ contains
         shadow_spec%outputs = [str('result')]
         shadow_spec%output_types = [TYPE_REAL64]
         shadow_spec%temp_prefix = str('real')
+        ! Temporaries are named after their values and never take a kind name,
+        ! whatever the prefix.
         source = emit_fortran_kernel_ir(temporary, shadow_spec, ok, message)
-        call require(.not. ok .and. index(message, 'temporary shadows') > 0, &
-            'Fortran accepted temporary named real32')
+        call require(ok, 'Fortran rejected a prefixed temporary: '//message)
+        call require(index(chars(source), ':: real32') == 0 .and. &
+            index(chars(source), ':: real64') == 0, 'temporary shadows a kind name')
         source = emit_cuda_device_ir(temporary, shadow_spec, ok, message)
-        call require(ok, 'CUDA rejected real32 temporary: '//message)
+        call require(ok, 'CUDA rejected a prefixed temporary: '//message)
     end subroutine intrinsic_shadowing
 
     subroutine require(condition, why)

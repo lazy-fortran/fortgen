@@ -24,6 +24,9 @@ module fortgen_kernel_emit
     use fortgen_precision, only: PRECISION_REAL64, PRECISION_REAL32, &
         PRECISION_MIXED, precision_is_valid, precision_name
     use fortgen_names, only: valid_fortran_name, same_fortran_name, map_fortran_names
+    use fortgen_mnemonic, only: name_pool_t, mnemonic_reserved_words, mnemonic_token, &
+        mnemonic_number, mnemonic_join, mnemonic_product, mnemonic_sum, mnemonic_power, &
+        mnemonic_call, mnemonic_binary, mnemonic_choice
     use fortgen_buffer, only: buffer_t
     use fortgen_layout, only: wrap_fortran_source
     use fortgen_batch_layout, only: batch_layout_t, GROUP_INPUT, GROUP_OUTPUT, &
@@ -69,6 +72,7 @@ module fortgen_kernel_emit
         type(str_t), allocatable :: args(:)
         type(str_t), allocatable :: outputs(:)
         integer, allocatable :: arg_types(:), output_types(:)
+        !> Optional text in front of every temporary name.
         type(str_t) :: temp_prefix
         integer :: target = TARGET_DEFAULT
         type(kernel_emission_policy_t) :: policy
@@ -116,6 +120,11 @@ contains
             return
         end if
         call apply_emission_policy(mapped_ir, mapped_spec%policy, prepared, ok, message)
+        if (.not. ok) then
+            source = str("")
+            return
+        end if
+        call check_temporaries(prepared, mapped_spec, ok, message)
         if (.not. ok) then
             source = str("")
             return
@@ -296,6 +305,8 @@ contains
         end do
         call apply_emission_policy(mapped_ir, mapped_spec%policy, prepared, ok, message)
         if (.not. ok) return
+        call check_temporaries(prepared, mapped_spec, ok, message)
+        if (.not. ok) return
         source = emit_fortran_batch_source(prepared, mapped_spec, original_names, &
             emitted_names, changed_names)
     end function emit_fortran_batch_ir
@@ -344,7 +355,8 @@ contains
         type(str_t) :: source
         type(kernel_ir_t) :: body
         type(strbuf_t) :: b
-        character(:), allocatable :: prefix, rhs, producer, message, in_kind, out_kind
+        character(:), allocatable :: rhs, producer, message, in_kind, out_kind
+        type(str_t), allocatable :: temps(:)
         character(:), allocatable :: tmp_kind, name, inner, pure_prefix
         logical :: ok, first
         logical, allocatable :: skip_nodes(:), varying(:)
@@ -355,12 +367,12 @@ contains
         layout = spec%layout
         call count_ir_uses(ir, use_counts)
         call mark_fma_children(ir, spec%policy, use_counts, skip_nodes)
-        prefix = chars(spec%temp_prefix)
-        if (len(prefix) == 0) prefix = "t"
         producer = chars(spec%producer)
         if (len(producer) == 0) producer = "fortgen"
         name = chars(spec%name)//"_batch"
         inner = chars(spec%name)//"_columns"
+        temps = temporary_names(ir, spec, skip_nodes, &
+            [str("batch_n"), str("batch_i"), str(name), str(inner), layout%names])
         pure_prefix = ""
         if (spec%pure_procedure) pure_prefix = "pure "
         in_kind = "real(real64)"
@@ -473,7 +485,7 @@ contains
                 if (.not. is_compound(ir%nodes(k)%operation)) cycle
                 if (skip_nodes(k)) cycle
                 if (.not. first) call b%append(", ")
-                call b%append(prefix//chars(str(k)))
+                call b%append(chars(temps(k)))
                 first = .false.
             end do
             call b%newline()
@@ -503,10 +515,11 @@ contains
         do k = 1, body%n_nodes
             if (.not. is_compound(body%nodes(k)%operation)) cycle
             if (skip_nodes(k)) cycle
-            rhs = render_node(body, k, prefix, BACKEND_FORTRAN, spec%policy, use_counts, &
+            rhs = render_node(body, k, temps, BACKEND_FORTRAN, spec%policy, use_counts, &
                 spec%precision, ok, message)
             if (.not. ok) error stop "validated kernel IR became unrenderable"
-            call b%append("            "//prefix//chars(str(k))//" = "//rhs)
+            rhs = unwrap(rhs)
+            call b%append("            "//chars(temps(k))//" = "//rhs)
             call b%newline()
             do j = 1, size(body%outputs)
                 if (body%outputs(j) == k) call append_output_store(j)
@@ -541,7 +554,7 @@ contains
             integer, intent(in) :: output
 
             call b%append("            "//chars(spec%outputs(output))//"(batch_i) = "// &
-                operand_reference(body, body%outputs(output), prefix, BACKEND_FORTRAN, &
+                operand_reference(body, body%outputs(output), temps, BACKEND_FORTRAN, &
                 spec%precision))
             call b%newline()
         end subroutine append_output_store
@@ -837,7 +850,8 @@ contains
         integer, intent(in) :: backend
         type(str_t) :: source
         type(strbuf_t) :: b
-        character(:), allocatable :: prefix, rhs, producer, message
+        character(:), allocatable :: rhs, producer, message
+        type(str_t), allocatable :: temps(:)
         logical :: ok
         logical, allocatable :: skip_nodes(:)
         integer, allocatable :: use_counts(:)
@@ -845,8 +859,7 @@ contains
 
         call count_ir_uses(ir, use_counts)
         call mark_fma_children(ir, spec%policy, use_counts, skip_nodes)
-        prefix = chars(spec%temp_prefix)
-        if (len(prefix) == 0) prefix = "t"
+        temps = temporary_names(ir, spec, skip_nodes)
         producer = chars(spec%producer)
         if (len(producer) == 0) producer = "fortgen"
 
@@ -883,17 +896,18 @@ contains
         do k = 1, ir%n_nodes
             if (.not. is_compound(ir%nodes(k)%operation)) cycle
             if (skip_nodes(k)) cycle
-            rhs = render_node(ir, k, prefix, backend, spec%policy, &
+            rhs = render_node(ir, k, temps, backend, spec%policy, &
                 use_counts, PRECISION_REAL64, ok, message)
             if (.not. ok) error stop "validated kernel IR became unrenderable"
-            call b%append("    "//prefix//chars(str(k))//" = "//rhs)
+            rhs = unwrap(rhs)
+            call b%append("    "//chars(temps(k))//" = "//rhs)
             call b%newline()
         end do
         call b%append("    return ")
         if (size(ir%outputs) > 1) call b%append("(")
         do k = 1, size(ir%outputs)
             if (k > 1) call b%append(", ")
-            call b%append(operand_reference(ir, ir%outputs(k), prefix, &
+            call b%append(operand_reference(ir, ir%outputs(k), temps, &
                 backend, PRECISION_REAL64))
         end do
         if (size(ir%outputs) > 1) call b%append(")")
@@ -1311,7 +1325,8 @@ contains
         logical, intent(in), optional :: changed_names(:)
         type(str_t) :: source
         type(strbuf_t) :: b
-        character(:), allocatable :: prefix, rhs, producer
+        character(:), allocatable :: rhs, producer
+        type(str_t), allocatable :: temps(:)
         logical :: ok, emit_openmp, emit_openacc
         logical, allocatable :: skip_nodes(:)
         integer, allocatable :: use_counts(:)
@@ -1323,8 +1338,7 @@ contains
         call count_ir_uses(ir, use_counts)
         call mark_fma_children(ir, spec%policy, use_counts, skip_nodes)
 
-        prefix = chars(spec%temp_prefix)
-        if (len(prefix) == 0) prefix = "t"
+        temps = temporary_names(ir, spec, skip_nodes)
         producer = chars(spec%producer)
         if (len(producer) == 0) producer = "fortgen"
 
@@ -1383,7 +1397,7 @@ contains
                 end if
             end if
             if (count_compounds(ir, skip_nodes) > 0) then
-                call append_temporary_declaration(b, prefix, ir, skip_nodes, &
+                call append_temporary_declaration(b, temps, ir, skip_nodes, &
                     spec%precision)
             end if
             if (emit_openmp) then
@@ -1416,13 +1430,13 @@ contains
         do k = 1, ir%n_nodes
             if (.not. is_compound(ir%nodes(k)%operation)) cycle
             if (skip_nodes(k)) cycle
-            rhs = render_node(ir, k, prefix, backend, spec%policy, use_counts, &
+            rhs = render_node(ir, k, temps, backend, spec%policy, use_counts, &
                 spec%precision, ok, message)
             if (.not. ok) error stop "validated kernel IR became unrenderable"
+            rhs = unwrap(rhs)
             if (backend == BACKEND_FORTRAN) then
                 call b%append("    ")
-                call b%append(prefix)
-                call b%append(chars(str(k)))
+                call b%append(chars(temps(k)))
                 call b%append(" = ")
                 call b%append(rhs)
             else
@@ -1435,8 +1449,7 @@ contains
                 else
                     call b%append("    const double ")
                 end if
-                call b%append(prefix)
-                call b%append(chars(str(k)))
+                call b%append(chars(temps(k)))
                 call b%append(" = ")
                 call b%append(rhs)
                 call b%append(";")
@@ -1449,13 +1462,13 @@ contains
                 call b%append("    ")
                 call b%append(chars(spec%outputs(k)))
                 call b%append(" = ")
-                call b%append(operand_reference(ir, ir%outputs(k), prefix, &
+                call b%append(operand_reference(ir, ir%outputs(k), temps, &
                     backend, spec%precision))
             else
                 call b%append("    *")
                 call b%append(chars(spec%outputs(k)))
                 call b%append(" = ")
-                call b%append(operand_reference(ir, ir%outputs(k), prefix, &
+                call b%append(operand_reference(ir, ir%outputs(k), temps, &
                     backend, spec%precision))
                 call b%append(";")
             end if
@@ -1541,7 +1554,7 @@ contains
         character(:), allocatable, intent(out) :: message
         integer :: k, j, operand, first, last, order_value
         real(real32) :: single_value
-        character(:), allocatable :: prefix, temporary, module_name
+        character(:), allocatable :: module_name
 
         ok = .false.
         message = ""
@@ -1648,9 +1661,8 @@ contains
                 return
             end if
         end do
-        prefix = chars(spec%temp_prefix)
-        if (len(prefix) == 0) prefix = "t"
-        if (.not. valid_fortran_name(prefix)) then
+        if (len(chars(spec%temp_prefix)) > 0 .and. &
+            .not. valid_fortran_name(chars(spec%temp_prefix))) then
             message = "kernel emitter: temporary prefix is invalid"
             return
         end if
@@ -1784,33 +1796,6 @@ contains
                     return
                 end if
             end if
-            if (is_compound(ir%nodes(k)%operation)) then
-                temporary = prefix//chars(str(k))
-                if (backend == BACKEND_FORTRAN .and. kernel_ir_is_typed(ir)) then
-                    if (typed_fortran_reserved(temporary)) then
-                        message = "kernel emitter: typed Fortran temporary shadows "// &
-                            "an intrinsic or kind name: "//temporary
-                        return
-                    end if
-                end if
-                if (backend == BACKEND_FORTRAN) then
-                    if (.not. valid_fortran_name(temporary)) then
-                        message = "kernel emitter: temporary name exceeds Fortran's "// &
-                            "63-character limit: "//temporary
-                        return
-                    end if
-                end if
-                if (backend == BACKEND_METAL .and. metal_reserved(temporary)) then
-                    message = "kernel emitter: temporary name is reserved in Metal: "//temporary
-                    return
-                end if
-                if (is_argument(temporary, spec%args) .or. &
-                    is_argument(temporary, spec%outputs)) then
-                    message = "kernel emitter: temporary collides with an argument: "// &
-                        temporary
-                    return
-                end if
-            end if
         end do
         do k = 1, size(ir%outputs)
             if (ir%outputs(k) < 1 .or. ir%outputs(k) > ir%n_nodes) then
@@ -1820,6 +1805,182 @@ contains
         end do
         ok = .true.
     end subroutine validate
+
+    !> Fortran limits identifiers to 63 characters, which a long temp_prefix
+    !> can exceed.
+    subroutine check_temporaries(ir, spec, ok, message)
+        type(kernel_ir_t), intent(in) :: ir
+        type(kernel_emit_spec_t), intent(in) :: spec
+        logical, intent(out) :: ok
+        character(:), allocatable, intent(out) :: message
+        type(str_t), allocatable :: temps(:)
+        logical, allocatable :: skip_nodes(:)
+        integer, allocatable :: use_counts(:)
+        integer :: k
+
+        call count_ir_uses(ir, use_counts)
+        call mark_fma_children(ir, spec%policy, use_counts, skip_nodes)
+        temps = temporary_names(ir, spec, skip_nodes)
+        ok = .true.
+        message = ""
+        do k = 1, size(temps)
+            if (len(chars(temps(k))) == 0) cycle
+            if (valid_fortran_name(chars(temps(k)))) cycle
+            ok = .false.
+            message = "kernel emitter: temporary name exceeds Fortran's "// &
+                "63-character limit: "//chars(temps(k))
+            return
+        end do
+    end subroutine check_temporaries
+
+    !> Name of every compound node that gets a temporary, built from the
+    !> expression it holds (fortgen_mnemonic), and empty elsewhere. The names
+    !> avoid the arguments, outputs, kernel name, `extra` and the reserved
+    !> words of every backend, so one kernel has the same names in every
+    !> language.
+    function temporary_names(ir, spec, skip_nodes, extra) result(temps)
+        type(kernel_ir_t), intent(in) :: ir
+        type(kernel_emit_spec_t), intent(in) :: spec
+        logical, intent(in) :: skip_nodes(:)
+        type(str_t), intent(in), optional :: extra(:)
+        type(str_t), allocatable :: temps(:)
+        type(str_t), allocatable :: tokens(:), parts(:)
+        type(name_pool_t) :: pool
+        character(:), allocatable :: stem, temp_prefix
+        integer :: k, j, first, n
+
+        call mnemonic_reserved_words(pool)
+        call pool%reserve(chars(spec%name))
+        call pool%reserve(chars(spec%special_module))
+        if (allocated(spec%args)) then
+            do j = 1, size(spec%args)
+                call pool%reserve(chars(spec%args(j)))
+            end do
+        end if
+        if (allocated(spec%outputs)) then
+            do j = 1, size(spec%outputs)
+                call pool%reserve(chars(spec%outputs(j)))
+            end do
+        end if
+        if (present(extra)) then
+            do j = 1, size(extra)
+                call pool%reserve(chars(extra(j)))
+            end do
+        end if
+        do k = 1, ir%n_nodes
+            if (ir%nodes(k)%operation /= IR_FUNCTION) cycle
+            call pool%reserve(chars(ir%nodes(k)%name))
+            if (fortran_function_supported(chars(ir%nodes(k)%name))) &
+                call pool%reserve(fortran_function_spelling(chars(ir%nodes(k)%name)))
+        end do
+
+        temp_prefix = chars(spec%temp_prefix)
+        allocate (temps(ir%n_nodes), tokens(ir%n_nodes))
+        do k = 1, ir%n_nodes
+            temps(k) = str("")
+            first = ir%nodes(k)%first_operand
+            n = ir%nodes(k)%n_operands
+            allocate (parts(n))
+            do j = 1, n
+                parts(j) = tokens(ir%operands(first + j - 1))
+            end do
+            stem = node_stem(ir, k, parts)
+            deallocate (parts)
+            if (.not. is_compound(ir%nodes(k)%operation)) then
+                tokens(k) = str(stem)
+                cycle
+            end if
+            if (skip_nodes(k)) then
+                tokens(k) = str(stem)
+                cycle
+            end if
+            if (metal_reserved(temp_prefix//stem)) stem = stem//"_v"
+            temps(k) = str(pool%claim(temp_prefix//stem))
+            tokens(k) = str(stem)
+            if (len(temp_prefix) == 0) tokens(k) = temps(k)
+        end do
+    end function temporary_names
+
+    !> Mnemonic of one node from the mnemonics of its operands.
+    function node_stem(ir, index, parts) result(stem)
+        type(kernel_ir_t), intent(in) :: ir
+        integer, intent(in) :: index
+        type(str_t), intent(in) :: parts(:)
+        character(:), allocatable :: stem
+        character(:), allocatable :: a, b, relation
+        type(kernel_ir_node_t) :: node
+        integer :: exponent
+
+        node = ir%nodes(index)
+
+        a = ""
+        b = ""
+        if (size(parts) >= 1) a = chars(parts(1))
+        if (size(parts) >= 2) b = chars(parts(2))
+        select case (node%operation)
+        case (IR_LITERAL)
+            select case (node%scalar_type)
+            case (TYPE_BOOL)
+                stem = "false"
+                if (node%bool_value) stem = "true"
+                stem = "is_"//stem
+            case (TYPE_UINT32, TYPE_UINT64)
+                stem = "c"
+                if (node%uint_hi == 0 .and. node%uint_lo <= 10) &
+                    stem = mnemonic_number(real(node%uint_lo, dp))
+            case default
+                stem = mnemonic_number(node%value)
+            end select
+        case (IR_SYMBOL, IR_CONSTANT)
+            stem = mnemonic_token(chars(node%name))
+        case (IR_ADD)
+            stem = mnemonic_sum(parts)
+        case (IR_MUL)
+            stem = mnemonic_product(parts)
+        case (IR_POW)
+            exponent = ir%operands(node%first_operand + 1)
+            if (ir%nodes(exponent)%operation == IR_LITERAL .and. &
+                ir%nodes(exponent)%scalar_type == TYPE_DEFAULT) then
+                stem = mnemonic_power(a, ir%nodes(exponent)%value, .true.)
+            else
+                stem = mnemonic_binary(a, "pow", b, "pow")
+            end if
+        case (IR_FUNCTION)
+            if (select_function(chars(node%name))) then
+                relation = chars(node%name)
+                stem = mnemonic_choice(chars(parts(3)), mnemonic_binary(a, &
+                    relation(8:), b, ""))
+            else
+                stem = mnemonic_call(chars(node%name), parts)
+            end if
+        case (IR_SUB); stem = mnemonic_sum([str(a), str("neg_"//b)])
+            if (stem == "total") stem = "diff"
+        case (IR_DIV); stem = mnemonic_binary(a, "over", b, "quot")
+        case (IR_SHL); stem = mnemonic_binary(a, "shl", chars(str(node%shift)), "shl")
+        case (IR_SHR); stem = mnemonic_binary(a, "shr", chars(str(node%shift)), "shr")
+        case (IR_BITAND); stem = mnemonic_binary(a, "band", b, "bits")
+        case (IR_BITOR); stem = mnemonic_binary(a, "bor", b, "bits")
+        case (IR_LT); stem = mnemonic_binary(a, "lt", b, "cmp")
+        case (IR_LE); stem = mnemonic_binary(a, "le", b, "cmp")
+        case (IR_EQ); stem = mnemonic_binary(a, "eq", b, "cmp")
+        case (IR_NE); stem = mnemonic_binary(a, "ne", b, "cmp")
+        case (IR_GE); stem = mnemonic_binary(a, "ge", b, "cmp")
+        case (IR_GT); stem = mnemonic_binary(a, "gt", b, "cmp")
+        case (IR_AND); stem = mnemonic_binary(a, "and", b, "cond")
+        case (IR_OR); stem = mnemonic_binary(a, "or", b, "cond")
+        case (IR_NOT); stem = mnemonic_join([str("not"), str(a)], "_", "cond")
+        case (IR_SELECT); stem = mnemonic_choice(b, a)
+        case (IR_CAST)
+            select case (node%scalar_type)
+            case (TYPE_REAL32); stem = mnemonic_join([str(a), str("r32")], "_", "cast")
+            case (TYPE_REAL64); stem = mnemonic_join([str(a), str("r64")], "_", "cast")
+            case default; stem = mnemonic_join([str(a), str("cast")], "_", "cast")
+            end select
+        case (IR_MULHI); stem = mnemonic_binary(a, "mulhi", b, "mulhi")
+        case default
+            stem = "tmp"
+        end select
+    end function node_stem
 
     !> True when the procedure, an argument or an output is named `merge`.
     logical function shadows_merge(spec) result(shadows)
@@ -1929,11 +2090,11 @@ contains
         end do
     end function duplicate_name
 
-    recursive function render_node(ir, index, prefix, backend, policy, use_counts, &
+    recursive function render_node(ir, index, temps, backend, policy, use_counts, &
             precision, ok, message) result(text)
         type(kernel_ir_t), intent(in) :: ir
         integer, intent(in) :: index, backend
-        character(*), intent(in) :: prefix
+        type(str_t), intent(in) :: temps(:)
         type(kernel_emission_policy_t), intent(in) :: policy
         integer, intent(in) :: use_counts(:)
         integer, intent(in) :: precision
@@ -1971,19 +2132,19 @@ contains
                 end if
                 operand = ir%operands(ir%nodes(index)%first_operand + k - 1)
                 if (should_inline_fma(ir, index, operand, policy, use_counts)) then
-                    rendered_child = render_node(ir, operand, prefix, backend, &
+                    rendered_child = render_node(ir, operand, temps, backend, &
                         policy, use_counts, precision, ok, message)
                     if (.not. ok) return
                     call b%append(rendered_child)
                 else
-                    call b%append(operand_reference(ir, operand, prefix, backend, &
+                    call b%append(operand_reference(ir, operand, temps, backend, &
                         precision))
                 end if
             end do
             call b%append(")")
             text = chars(b%to_str())
         case (IR_SUB:IR_DIV)
-            text = typed_expression(ir, index, prefix, backend, precision)
+            text = typed_expression(ir, index, temps, backend, precision)
         case (IR_POW)
             operand = ir%operands(ir%nodes(index)%first_operand)
             integer_power = literal_integer(ir, &
@@ -1997,7 +2158,7 @@ contains
                 do k = 1, -exponent
                     if (k > 1) call b%append(" * ")
                     call b%append("("//literal_text(1.0_dp, backend, precision)//" / ")
-                    call b%append(operand_reference(ir, operand, prefix, backend, precision))
+                    call b%append(operand_reference(ir, operand, temps, backend, precision))
                     call b%append(")")
                 end do
                 call b%append(")")
@@ -2010,7 +2171,7 @@ contains
                 call b%append("(")
                 do k = 1, exponent
                     if (k > 1) call b%append(" * ")
-                    call b%append(operand_reference(ir, operand, prefix, backend, &
+                    call b%append(operand_reference(ir, operand, temps, backend, &
                         precision))
                 end do
                 call b%append(")")
@@ -2019,7 +2180,7 @@ contains
                 return
             end if
             call b%append("(")
-            call b%append(operand_reference(ir, operand, prefix, backend, precision))
+            call b%append(operand_reference(ir, operand, temps, backend, precision))
             if (python_family(backend) .and. integer_power) then
                 call b%append(" ** "//chars(str(exponent))//")")
                 text = chars(b%to_str())
@@ -2031,7 +2192,7 @@ contains
             else
                 call b%append(", ")
                 call b%append(operand_reference(ir, &
-                    ir%operands(ir%nodes(index)%first_operand + 1), prefix, backend, &
+                    ir%operands(ir%nodes(index)%first_operand + 1), temps, backend, &
                     precision))
                 call b%append(")")
                 text = power_text(backend)//chars(b%to_str())
@@ -2039,13 +2200,13 @@ contains
                 return
             end if
             call b%append(operand_reference(ir, &
-                ir%operands(ir%nodes(index)%first_operand + 1), prefix, backend, &
+                ir%operands(ir%nodes(index)%first_operand + 1), temps, backend, &
                 precision))
             call b%append(")")
             text = chars(b%to_str())
         case (IR_FUNCTION)
             if (select_function(chars(ir%nodes(index)%name))) then
-                text = select_text(ir, index, prefix, backend, precision)
+                text = select_text(ir, index, temps, backend, precision)
                 ok = .true.
                 return
             end if
@@ -2053,11 +2214,11 @@ contains
             if (python_family(backend) .and. ir%nodes(index)%n_operands > 2) then
                 ! maximum/minimum are binary: nest them left to right.
                 operand = ir%operands(ir%nodes(index)%first_operand)
-                text = operand_reference(ir, operand, prefix, backend, precision)
+                text = operand_reference(ir, operand, temps, backend, precision)
                 do k = 2, ir%nodes(index)%n_operands
                     operand = ir%operands(ir%nodes(index)%first_operand + k - 1)
                     text = name//"("//text//", "// &
-                        operand_reference(ir, operand, prefix, backend, precision)//")"
+                        operand_reference(ir, operand, temps, backend, precision)//")"
                 end do
                 ok = .true.
                 return
@@ -2067,11 +2228,11 @@ contains
                 ! metal::min/max and C fmin/fmax take exactly two arguments;
                 ! nesting selects the same element, so the value is unchanged.
                 operand = ir%operands(ir%nodes(index)%first_operand)
-                text = operand_reference(ir, operand, prefix, backend, precision)
+                text = operand_reference(ir, operand, temps, backend, precision)
                 do k = 2, ir%nodes(index)%n_operands
                     operand = ir%operands(ir%nodes(index)%first_operand + k - 1)
                     text = name//"("//text//", "// &
-                        operand_reference(ir, operand, prefix, backend, precision)//")"
+                        operand_reference(ir, operand, temps, backend, precision)//")"
                 end do
                 ok = .true.
                 return
@@ -2085,7 +2246,7 @@ contains
                     integer_order_function(chars(ir%nodes(index)%name))) then
                     call b%append(integer_order_text(ir, operand))
                 else
-                    call b%append(operand_reference(ir, operand, prefix, backend, &
+                    call b%append(operand_reference(ir, operand, temps, backend, &
                         precision))
                 end if
             end do
@@ -2101,10 +2262,10 @@ contains
 
     !> `a` where `l <relation> r` holds, otherwise `b`. Both values are
     !> earlier nodes and already evaluated: this selects a value, not a region.
-    function select_text(ir, index, prefix, backend, precision) result(text)
+    function select_text(ir, index, temps, backend, precision) result(text)
         type(kernel_ir_t), intent(in) :: ir
         integer, intent(in) :: index, backend
-        character(*), intent(in) :: prefix
+        type(str_t), intent(in) :: temps(:)
         integer, intent(in) :: precision
         character(:), allocatable :: text
         character(:), allocatable :: relation, condition, chosen, other
@@ -2119,12 +2280,12 @@ contains
             relation = " != "
             if (backend == BACKEND_FORTRAN) relation = " /= "
         end select
-        condition = operand_reference(ir, ir%operands(first), prefix, backend, &
+        condition = operand_reference(ir, ir%operands(first), temps, backend, &
             precision)//relation//operand_reference(ir, ir%operands(first + 1), &
-            prefix, backend, precision)
-        chosen = operand_reference(ir, ir%operands(first + 2), prefix, backend, &
+            temps, backend, precision)
+        chosen = operand_reference(ir, ir%operands(first + 2), temps, backend, &
             precision)
-        other = operand_reference(ir, ir%operands(first + 3), prefix, backend, &
+        other = operand_reference(ir, ir%operands(first + 3), temps, backend, &
             precision)
         if (backend == BACKEND_FORTRAN) then
             text = "merge("//chosen//", "//other//", "//condition//")"
@@ -2199,15 +2360,15 @@ contains
             ir%nodes(operand)%n_operands >= 2 .and. use_counts(operand) == 1
     end function should_inline_fma
 
-    function operand_reference(ir, index, prefix, backend, precision) result(text)
+    function operand_reference(ir, index, temps, backend, precision) result(text)
         type(kernel_ir_t), intent(in) :: ir
         integer, intent(in) :: index, backend
-        character(*), intent(in) :: prefix
+        type(str_t), intent(in) :: temps(:)
         integer, intent(in) :: precision
         character(:), allocatable :: text
 
         if (is_compound(ir%nodes(index)%operation)) then
-            text = prefix//chars(str(index))
+            text = chars(temps(index))
         else
             text = render_atom(ir%nodes(index), backend, precision)
         end if
@@ -2235,13 +2396,97 @@ contains
         end select
     end function render_atom
 
+    !> `text` without parentheses that enclose all of it.
+    pure function unwrap(text) result(inner)
+        character(*), intent(in) :: text
+        character(:), allocatable :: inner
+        integer :: k, depth
+
+        inner = text
+        do while (len(inner) >= 2)
+            if (inner(1:1) /= "(" .or. inner(len(inner):) /= ")") return
+            depth = 0
+            do k = 1, len(inner) - 1
+                if (inner(k:k) == "(") depth = depth + 1
+                if (inner(k:k) == ")") depth = depth - 1
+                if (depth == 0) return
+            end do
+            inner = inner(2:len(inner) - 1)
+        end do
+    end function unwrap
+
+    !> Shortest decimal that reads back as `value`, and with `single` also
+    !> rounds to the same binary32 number as the 17-digit form, so a kernel
+    !> computes bit for bit what it computed with 17 digits. 2.0, 0.125,
+    !> 1.0e-10 and 0.30000000000000004 rather than 2.0000000000000000E+000.
+    function decimal_text(value, single) result(text)
+        real(dp), intent(in) :: value
+        logical, intent(in) :: single
+        character(:), allocatable :: text
+        character(len=48) :: buffer, form
+        character(:), allocatable :: mantissa, digits, sign
+        real(dp) :: back
+        real(real32) :: back32, reference32
+        integer :: d, e, mark
+
+        write (buffer, '(es25.16e3)') value
+        if (.not. ieee_is_finite(value)) then
+            text = trim(adjustl(buffer))
+            return
+        end if
+        read (buffer, *) reference32
+        do d = 0, 16
+            write (form, '(a,i0,a,i0,a)') '(es', d + 12, '.', d, 'e3)'
+            write (buffer, form) value
+            read (buffer, *) back
+            if (back /= value) cycle
+            if (single) then
+                read (buffer, *) back32
+                if (back32 /= reference32) cycle
+            end if
+            exit
+        end do
+        buffer = adjustl(buffer)
+        sign = ""
+        if (buffer(1:1) == "-") then
+            sign = "-"
+            buffer = buffer(2:)
+        end if
+        mark = index(buffer, "E")
+        read (buffer(mark + 1:), *) e
+        mantissa = buffer(:mark - 1)
+        digits = mantissa(1:1)//mantissa(3:)
+        do while (len(digits) > 1)
+            if (digits(len(digits):) /= "0") exit
+            digits = digits(:len(digits) - 1)
+        end do
+        if (e >= 0 .and. e < 16) then
+            if (len(digits) <= e + 1) then
+                text = digits//repeat("0", e + 1 - len(digits))//".0"
+            else
+                text = digits(:e + 1)//"."//digits(e + 2:)
+            end if
+        else if (e < 0 .and. e > -5) then
+            text = "0."//repeat("0", -e - 1)//digits
+        else
+            text = digits(1:1)//"."
+            if (len(digits) > 1) then
+                text = text//digits(2:)
+            else
+                text = text//"0"
+            end if
+            text = text//"e"//chars(str(e))
+        end if
+        text = sign//text
+    end function decimal_text
+
     function literal_text(value, backend, precision) result(text)
         real(dp), intent(in) :: value
         integer, intent(in) :: backend
         integer, intent(in) :: precision
         character(:), allocatable :: text
 
-        text = chars(str(value, "(es25.16e3)"))
+        text = decimal_text(value, precision /= PRECISION_REAL64)
         if (backend == BACKEND_FORTRAN) then
             if (precision == PRECISION_REAL32 .or. precision == PRECISION_MIXED) then
                 text = text//"_real32"
@@ -2621,9 +2866,9 @@ contains
         call b%newline()
     end subroutine append_declaration
 
-    subroutine append_temporary_declaration(b, prefix, ir, skip_nodes, precision)
+    subroutine append_temporary_declaration(b, temps, ir, skip_nodes, precision)
         type(strbuf_t), intent(inout) :: b
-        character(*), intent(in) :: prefix
+        type(str_t), intent(in) :: temps(:)
         type(kernel_ir_t), intent(in) :: ir
         logical, intent(in), optional :: skip_nodes(:)
         integer, intent(in) :: precision
@@ -2635,7 +2880,7 @@ contains
                 if (.not. is_compound(ir%nodes(k)%operation)) cycle
                 call b%append("    "// &
                     scalar_spelling(ir%nodes(k)%scalar_type, BACKEND_FORTRAN)// &
-                    " :: "//prefix//chars(str(k)))
+                    " :: "//chars(temps(k)))
                 call b%newline()
             end do
             return
@@ -2652,7 +2897,7 @@ contains
                 if (skip_nodes(k)) cycle
             end if
             if (.not. first) call b%append(", ")
-            call b%append(prefix//chars(str(k)))
+            call b%append(chars(temps(k)))
             first = .false.
         end do
         call b%newline()
@@ -2841,22 +3086,22 @@ contains
         end select
     end function typed_literal
 
-    function typed_expression(ir, index, prefix, backend, precision) result(text)
+    function typed_expression(ir, index, temps, backend, precision) result(text)
         type(kernel_ir_t), intent(in) :: ir
         integer, intent(in) :: index, backend, precision
-        character(*), intent(in) :: prefix
+        type(str_t), intent(in) :: temps(:)
         character(:), allocatable :: text, a, b, c, op, target_type
         integer :: first, operation, scalar_type
 
         first = ir%nodes(index)%first_operand
         operation = ir%nodes(index)%operation
         scalar_type = ir%nodes(index)%scalar_type
-        a = operand_reference(ir, ir%operands(first), prefix, backend, precision)
+        a = operand_reference(ir, ir%operands(first), temps, backend, precision)
         if (ir%nodes(index)%n_operands >= 2) &
-            b = operand_reference(ir, ir%operands(first + 1), prefix, backend, precision)
+            b = operand_reference(ir, ir%operands(first + 1), temps, backend, precision)
         select case (operation)
         case (IR_SELECT)
-            c = operand_reference(ir, ir%operands(first + 2), prefix, backend, precision)
+            c = operand_reference(ir, ir%operands(first + 2), temps, backend, precision)
             text = "("//a//" ? "//b//" : "//c//")"
             if (backend == BACKEND_FORTRAN) text = "merge("//b//", "//c//", "//a//")"
         case (IR_CAST)

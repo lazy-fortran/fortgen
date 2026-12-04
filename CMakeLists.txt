@@ -35,6 +35,7 @@ target_sources(fortgen PRIVATE
     src/fortgen_batch_layout.f90
     src/fortgen_banner.f90
     src/fortgen_names.f90
+    src/fortgen_mnemonic.f90
     src/fortgen_precision_emit.f90
     src/fortgen_kernel_target.f90
     src/fortgen_kernel_ir.f90

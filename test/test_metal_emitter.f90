@@ -64,7 +64,7 @@ contains
         call require(index(text, "metal::pow(") > 0, "general power is not metal::pow")
         call require(index(text, "metal::acos(-1.0f)") > 0, &
             "pi is not a Metal constant expression")
-        call require(index(text, "E+000f") > 0, "literals are not real32")
+        call require(index(text, "2.0f") > 0, "literals are not real32")
         call require(index(text, "double") == 0, "double reached Metal output")
         call require(index(text, "acosf") == 0, "CUDA suffix-f math in Metal output")
         call require(index(text, "real32") == 0, "Fortran kind in Metal output")
@@ -86,7 +86,7 @@ contains
         tuned%policy%shape_fma = .false.
         text = emit_metal_device_ir(ir, tuned, ok, message)
         call require(ok, message)
-        call require(index(chars(text), "t11") > 0, &
+        call require(index(chars(text), "const float neg_x_inv_x = ") > 0, &
             "shape_fma off did not materialize the multiply")
 
         tuned = spec
@@ -94,7 +94,7 @@ contains
         text = emit_metal_device_ir(ir, tuned, ok, message)
         call require(ok, message)
         call require(index(chars(text), &
-            "metal::pow(x, (-1.0000000000000000E+000f))") > 0, &
+            "metal::pow(x, (-1.0f))") > 0, &
             "small_power_limit 0 did not retain the general Metal power")
     end subroutine policy_knobs
 
@@ -184,14 +184,16 @@ contains
         source = emit_metal_device_ir(altered, bad, ok, message)
         call require(.not. ok .and. index(message, "symbol name is reserved") > 0, &
             "reserved Metal symbol accepted through case-insensitive argument lookup")
+        ! An argument named like a temporary keeps its name; the temporary
+        ! takes the next free one.
         bad = spec
-        bad%temp_prefix = str("t")
-        bad%args(1) = str("t9")
+        bad%args(3) = str("inv_x")
         altered = ir
-        altered%nodes(1)%name = bad%args(1)
+        altered%nodes(3)%name = bad%args(3)
         source = emit_metal_device_ir(altered, bad, ok, message)
-        call require(.not. ok .and. index(message, "temporary collides") > 0, &
-            "Metal temporary collision accepted")
+        call require(ok, message)
+        call require(index(chars(source), "const float inv_x_2 = 1.0f / x;") > 0, &
+            "temporary took an argument name")
     end subroutine reserved_names
 
     !> Every refused name was checked against the installed Metal toolchain,
@@ -218,7 +220,6 @@ contains
             one_spec%name = str("metal_probe")
             one_spec%args = [str("x")]
             one_spec%outputs = [str("y")]
-            one_spec%temp_prefix = str("t")
             one_spec%target = TARGET_METAL
             one_spec%precision = PRECISION_REAL32
             one_spec%producer = str("fortgen")
