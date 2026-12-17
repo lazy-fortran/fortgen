@@ -10,7 +10,8 @@ program doc_kernels
     use fortgen_kernel_ir, only: kernel_ir_t
     use fortgen_kernel_emit, only: kernel_emit_spec_t, emit_fortran_kernel_ir, &
         emit_cuda_device_ir, emit_jax_kernel_ir, emit_fortran_batch_ir, &
-        emit_cuda_batch_ir, emit_jax_batch_ir, TARGET_CUDA, TARGET_DEFAULT, &
+        emit_cuda_batch_ir, emit_jax_batch_ir, emit_warp_kernel_ir, &
+        emit_warp_batch_ir, TARGET_CUDA, TARGET_DEFAULT, &
         PRECISION_REAL32, PRECISION_MIXED
     use fortgen_precision_emit, only: emit_cpu_precision_variants
     use fortgen_string, only: str_t, chars
@@ -68,6 +69,8 @@ program doc_kernels
     variant%target = TARGET_DEFAULT
     source = emit_jax_kernel_ir(ir, variant, ok, message)
     call put_source('gauss_jax.py')
+    source = emit_warp_kernel_ir(ir, variant, ok, message)
+    call put_source('gauss_warp.py')
 
     variant = spec
     variant%precision = PRECISION_REAL32
@@ -91,6 +94,8 @@ program doc_kernels
     variant%target = TARGET_DEFAULT
     source = emit_jax_batch_ir(ir, variant, ok, message)
     call put_source('gauss_batch_jax.py')
+    source = emit_warp_batch_ir(ir, variant, ok, message)
+    call put_source('gauss_batch_warp.py')
     call check_readme(gauss_nodes//'end'//nl, readme_f90)
 
 contains

@@ -56,3 +56,44 @@ end program driver
         xv, yv, actual = map(float, row.split())
         expected = math.sin(xv*yv)/(1 + xv*xv)
         assert math.isclose(actual, expected, rel_tol=2e-14, abs_tol=2e-14)
+
+
+def test_sympy_to_warp_values_and_tape_gradient(tmp_path):
+    wp = pytest.importorskip("warp")
+    np = pytest.importorskip("numpy")
+    import importlib.util
+
+    x, y = sp.symbols("x y", real=True)
+    expression = sp.sin(x*y)/(1 + x**2) + sp.exp(-y)*x**3
+    source = kernel({"f": expression}, args=[x, y], name="warp_fixture").emit_warp()
+    # Warp reads kernel source with inspect, so the leaf lives in a file.
+    path = tmp_path / "warp_fixture.py"
+    path.write_text(source + '''
+
+@wp.kernel
+def run(xs: wp.array(dtype=wp.float64), ys: wp.array(dtype=wp.float64),
+        out: wp.array(dtype=wp.float64)):
+    i = wp.tid()
+    out[i] = warp_fixture(xs[i], ys[i])
+''')
+    spec = importlib.util.spec_from_file_location("warp_fixture", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    xv = np.array([-1.25, 0.5, 2.0])
+    yv = np.array([0.75, -0.5, 1.5])
+    xs = wp.array(xv, dtype=wp.float64, requires_grad=True)
+    ys = wp.array(yv, dtype=wp.float64, requires_grad=True)
+    out = wp.zeros(3, dtype=wp.float64, requires_grad=True)
+    with wp.Tape() as tape:
+        wp.launch(module.run, dim=3, inputs=[xs, ys], outputs=[out], device="cpu")
+    tape.backward(grads={out: wp.array(np.ones(3), dtype=wp.float64)})
+
+    f = sp.lambdify((x, y), expression, "math")
+    fx = sp.lambdify((x, y), sp.diff(expression, x), "math")
+    fy = sp.lambdify((x, y), sp.diff(expression, y), "math")
+    for i in range(3):
+        for got, want in ((out.numpy()[i], f(xv[i], yv[i])),
+                          (xs.grad.numpy()[i], fx(xv[i], yv[i])),
+                          (ys.grad.numpy()[i], fy(xv[i], yv[i]))):
+            assert math.isclose(got, want, rel_tol=1e-14, abs_tol=1e-14)

@@ -49,7 +49,8 @@ writes to `OUTPUT`, or to standard output without it.
 | `metal` | Metal function for one point (real32) |
 | `python` | NumPy function |
 | `jax` | `jax.numpy` function in binary64 |
-| `fortran-batch`, `cuda-batch`, `jax-batch` | loop, CUDA kernel or `jax.vmap` over many points, see [Batches](|url|/page/user/batch.html) |
+| `warp` | NVIDIA Warp `@wp.func` (real64 or real32) |
+| `fortran-batch`, `cuda-batch`, `jax-batch`, `warp-batch` | loop, CUDA kernel, `jax.vmap` or `@wp.kernel` over many points, see [Batches](|url|/page/user/batch.html) |
 
 `fortgen-tile` writes register-tile GEMM kernels in assembly, see
 [tile kernels](|url|/page/user/reference/tile-kernels.html).

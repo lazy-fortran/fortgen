@@ -53,3 +53,20 @@ fortgen-codegen jax-batch gauss_batch.fgir gauss_batch_jax.py
 ```python
 {!build/doc-media/gauss_batch_jax.py!}
 ```
+
+# Warp
+
+```sh
+fortgen-codegen warp-batch gauss_batch.fgir gauss_batch_warp.py
+```
+
+```python
+{!build/doc-media/gauss_batch_warp.py!}
+```
+
+```python
+wp.launch(gauss_batch, dim=n, inputs=[xs, gd, s])
+```
+
+One thread per point. A group of width 0 is a `wp.array` of shape \((n)\), a
+wider group a `wp.array2d` of shape \((n, w)\).

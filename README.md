@@ -2,7 +2,7 @@
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24223509.svg)](https://doi.org/10.5281/zenodo.24223509)
 
-fortgen generates Fortran, CUDA, Metal, NumPy and JAX kernels from one scalar
+fortgen generates Fortran, CUDA, Metal, NumPy, JAX and NVIDIA Warp kernels from one scalar
 kernel intermediate representation (IR).
 
 Documentation: <https://lazy-fortran.github.io/fortgen/>

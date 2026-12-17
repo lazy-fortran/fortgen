@@ -51,7 +51,7 @@ contains
             ' private product public raise real real32 real64 register restrict'// &
             ' return short sign signed sin sinh sizeof sqrt static struct sum'// &
             ' switch tan tanh this thread threadidx tiny true try type uint'// &
-            ' ulong union unsigned using void volatile where while with xor yield'// &
+            ' ulong union unsigned using void volatile warp where while with wp xor yield'// &
             ' '
         integer :: start, stop
 

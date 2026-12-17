@@ -14,4 +14,7 @@ k = kernel({"f": sp.sin(x + y) + (x + y)**2}, name="demo")
 print(k.emit_fortran())
 ```
 
+`k.emit_cuda()` and `k.emit_warp()` emit the same kernel as a CUDA device
+function and as a Warp `@wp.func`.
+
 Set `FORTGEN_CODEGEN` to override the executable command.
