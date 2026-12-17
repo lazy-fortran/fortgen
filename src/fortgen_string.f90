@@ -459,21 +459,24 @@ contains
         character(:), allocatable :: mantissa, digits, sign
         real(real64) :: back
         real(real32) :: back32, reference32
-        integer :: d, e, mark
+        integer :: d, e, mark, overflow
 
         write (buffer, '(es25.16e3)') value
         if (.not. ieee_is_finite(value)) then
             text = trim(adjustl(buffer))
             return
         end if
-        read (buffer, *) reference32
+        ! A decimal beyond the range of the kind read is an I/O error under
+        ! Flang and silent under gfortran. Both store the signed infinity,
+        ! which compares as wanted below.
+        read (buffer, *, iostat=overflow) reference32
         do d = 0, 16
             write (form, '(a,i0,a,i0,a)') '(es', d + 12, '.', d, 'e3)'
             write (buffer, form) value
-            read (buffer, *) back
+            read (buffer, *, iostat=overflow) back
             if (back /= value) cycle
             if (single) then
-                read (buffer, *) back32
+                read (buffer, *, iostat=overflow) back32
                 if (back32 /= reference32) cycle
             end if
             exit
