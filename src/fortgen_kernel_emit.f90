@@ -39,6 +39,7 @@ module fortgen_kernel_emit
     public :: emit_jax_kernel_ir, emit_fortran_batch_ir, emit_jax_batch_ir
     public :: emit_cuda_batch_ir, emit_metal_device_ir
     public :: emit_warp_kernel_ir, emit_warp_batch_ir, emit_warp_grad_ir
+    public :: emit_torch_kernel_ir, emit_jax_grad_ir, emit_torch_grad_ir
     public :: TARGET_DEFAULT, TARGET_FORTRAN_CPU
     public :: TARGET_FORTRAN_OPENMP_TARGET, TARGET_FORTRAN_OPENACC
     public :: TARGET_FORTRAN_OPENMP_TARGET_AND_OPENACC, TARGET_CUDA
@@ -61,6 +62,7 @@ module fortgen_kernel_emit
     integer, parameter :: BACKEND_METAL = 4
     integer, parameter :: BACKEND_JAX = 5
     integer, parameter :: BACKEND_WARP = 6
+    integer, parameter :: BACKEND_TORCH = 7
 
     type :: kernel_emission_policy_t
         integer :: small_power_limit = 3
@@ -1006,37 +1008,10 @@ contains
         character(:), allocatable, intent(out) :: message
         type(str_t) :: source, leaf
         type(kernel_ir_t) :: prepared
-        integer :: n_args, n_outputs, k
 
         source = str("")
-        n_args = size(primal_spec%args)
-        n_outputs = size(primal_spec%outputs)
-        ok = .false.
-        if (vjp_spec%precision /= primal_spec%precision) then
-            message = "kernel emitter: Warp gradient precision differs from the primal"
-            return
-        end if
-        if (chars(vjp_spec%name) == chars(primal_spec%name)) then
-            message = "kernel emitter: Warp gradient needs a name other than the primal"
-            return
-        end if
-        if (size(vjp_spec%args) /= n_args + n_outputs) then
-            message = "kernel emitter: Warp gradient takes the primal arguments "// &
-                "and one adjoint per primal output"
-            return
-        end if
-        do k = 1, n_args
-            if (chars(vjp_spec%args(k)) /= chars(primal_spec%args(k))) then
-                message = "kernel emitter: Warp gradient argument differs from "// &
-                    "the primal: "//chars(vjp_spec%args(k))
-                return
-            end if
-        end do
-        if (size(vjp_spec%outputs) /= n_args) then
-            message = "kernel emitter: Warp gradient returns one adjoint per "// &
-                "primal argument"
-            return
-        end if
+        call check_grad_pair(primal_spec, vjp_spec, BACKEND_WARP, ok, message)
+        if (.not. ok) return
         leaf = emit_warp_kernel_ir(primal_ir, primal_spec, ok, message)
         if (.not. ok) return
         call validate(vjp_ir, vjp_spec, BACKEND_WARP, ok, message)
@@ -1048,11 +1023,211 @@ contains
             grad_of=chars(primal_spec%name))))
     end function emit_warp_grad_ir
 
-    function emit_python_source(ir, spec, backend, grad_of) result(source)
+    !> A PyTorch function of tensors that returns one tensor, or a tuple in
+    !> declared output order, built from torch operations. Precision real64
+    !> or real32: literals are Python floats and take the tensors' dtype.
+    function emit_torch_kernel_ir(ir, spec, ok, message) result(source)
+        type(kernel_ir_t), intent(in) :: ir
+        type(kernel_emit_spec_t), intent(in) :: spec
+        logical, intent(out) :: ok
+        character(:), allocatable, intent(out) :: message
+        type(str_t) :: source
+        type(kernel_ir_t) :: prepared
+
+        source = str("")
+        call validate(ir, spec, BACKEND_TORCH, ok, message)
+        if (.not. ok) return
+        call apply_emission_policy(ir, spec%policy, prepared, ok, message)
+        if (.not. ok) return
+        source = emit_python_source(prepared, spec, BACKEND_TORCH)
+    end function emit_torch_kernel_ir
+
+    !> `primal` as a `jax.custom_vjp` function whose reverse derivative is
+    !> `vjp`, with the argument and output conventions of emit_warp_grad_ir.
+    !> Cotangents of broadcast arguments are summed back to their shapes.
+    function emit_jax_grad_ir(primal_ir, primal_spec, vjp_ir, vjp_spec, ok, &
+        message) result(source)
+        type(kernel_ir_t), intent(in) :: primal_ir, vjp_ir
+        type(kernel_emit_spec_t), intent(in) :: primal_spec, vjp_spec
+        logical, intent(out) :: ok
+        character(:), allocatable, intent(out) :: message
+        type(str_t) :: source
+
+        source = emit_python_grad(primal_ir, primal_spec, vjp_ir, vjp_spec, &
+            BACKEND_JAX, ok, message)
+    end function emit_jax_grad_ir
+
+    !> `primal` as a function over a `torch.autograd.Function` whose backward
+    !> is `vjp`, with the conventions of emit_warp_grad_ir. Arguments are
+    !> tensors. Cotangents of broadcast arguments are summed to their shapes.
+    function emit_torch_grad_ir(primal_ir, primal_spec, vjp_ir, vjp_spec, ok, &
+        message) result(source)
+        type(kernel_ir_t), intent(in) :: primal_ir, vjp_ir
+        type(kernel_emit_spec_t), intent(in) :: primal_spec, vjp_spec
+        logical, intent(out) :: ok
+        character(:), allocatable, intent(out) :: message
+        type(str_t) :: source
+
+        source = emit_python_grad(primal_ir, primal_spec, vjp_ir, vjp_spec, &
+            BACKEND_TORCH, ok, message)
+    end function emit_torch_grad_ir
+
+    function emit_python_grad(primal_ir, primal_spec, vjp_ir, vjp_spec, backend, &
+        ok, message) result(source)
+        type(kernel_ir_t), intent(in) :: primal_ir, vjp_ir
+        type(kernel_emit_spec_t), intent(in) :: primal_spec, vjp_spec
+        integer, intent(in) :: backend
+        logical, intent(out) :: ok
+        character(:), allocatable, intent(out) :: message
+        type(str_t) :: source
+        type(kernel_ir_t) :: primal_prepared, vjp_prepared
+        type(kernel_emit_spec_t) :: inner, inner_vjp
+        type(strbuf_t) :: b
+        character(:), allocatable :: name, primal, vjp, args, cotangents, adjoints
+        character(len=1), parameter :: nl = new_line("a")
+        integer :: k, n_args
+
+        source = str("")
+        call check_grad_pair(primal_spec, vjp_spec, backend, ok, message)
+        if (.not. ok) return
+        call validate(primal_ir, primal_spec, backend, ok, message)
+        if (.not. ok) return
+        call validate(vjp_ir, vjp_spec, backend, ok, message)
+        if (.not. ok) return
+        call apply_emission_policy(primal_ir, primal_spec%policy, primal_prepared, ok, &
+            message)
+        if (.not. ok) return
+        call apply_emission_policy(vjp_ir, vjp_spec%policy, vjp_prepared, ok, message)
+        if (.not. ok) return
+        name = chars(primal_spec%name)
+        ! The plain functions are private; `name` is the differentiable one.
+        primal = "_"//name
+        vjp = "_"//chars(vjp_spec%name)
+        inner = primal_spec
+        inner%name = str(primal)
+        inner_vjp = vjp_spec
+        inner_vjp%name = str(vjp)
+        n_args = size(primal_spec%args)
+        args = ""
+        do k = 1, n_args
+            if (k > 1) args = args//", "
+            args = args//chars(primal_spec%args(k))
+        end do
+        cotangents = "cotangent"
+        if (size(primal_spec%outputs) > 1) cotangents = "*cotangent"
+        adjoints = ""
+        do k = 1, n_args
+            if (n_args == 1) then
+                adjoints = "_sum_to(adjoint, "//chars(primal_spec%args(k))//"),"
+            else
+                adjoints = adjoints//"_sum_to(adjoint["//chars(str(k - 1))//"], "// &
+                    chars(primal_spec%args(k))//"), "
+            end if
+        end do
+
+        call b%append(chars(emit_python_source(primal_prepared, inner, backend)))
+        call b%newline()
+        call b%newline()
+        call b%append(chars(emit_python_source(vjp_prepared, inner_vjp, backend, &
+            bare=.true.)))
+        if (backend == BACKEND_JAX) then
+            call b%append(nl//nl// &
+                "def _sum_to(value, like):"//nl// &
+                "    shape = jnp.shape(like)"//nl// &
+                "    value = jnp.broadcast_to(value, jnp.broadcast_shapes(jnp.shape(value), shape))"//nl// &
+                "    value = value.sum(axis=tuple(range(value.ndim - len(shape))))"//nl// &
+                "    axes = tuple(k for k, n in enumerate(shape) if n == 1 and value.shape[k] != 1)"//nl// &
+                "    return value.sum(axis=axes, keepdims=True) if axes else value"//nl// &
+                nl//nl// &
+                "@jax.custom_vjp"//nl// &
+                "def "//name//"("//args//"):"//nl// &
+                "    return "//primal//"("//args//")"//nl// &
+                nl//nl// &
+                "def "//primal//"_fwd("//args//"):"//nl// &
+                "    return "//primal//"("//args//"), ("//args//",)"//nl// &
+                nl//nl// &
+                "def "//primal//"_bwd(residuals, cotangent):"//nl// &
+                "    "//args//", = residuals"//nl// &
+                "    adjoint = "//vjp//"("//args//", "//cotangents//")"//nl// &
+                "    return ("//adjoints//")"//nl// &
+                nl//nl// &
+                name//".defvjp("//primal//"_fwd, "//primal//"_bwd)"//nl)
+        else
+            call b%append(nl//nl// &
+                "def _sum_to(value, like):"//nl// &
+                "    value = torch.as_tensor(value, dtype=like.dtype, device=like.device)"//nl// &
+                "    return value.expand(torch.broadcast_shapes(value.shape, like.shape))"// &
+                ".sum_to_size(like.shape)"//nl// &
+                nl//nl// &
+                "class "//primal//"_function(torch.autograd.Function):"//nl// &
+                "    @staticmethod"//nl// &
+                "    def forward(ctx, "//args//"):"//nl// &
+                "        ctx.save_for_backward("//args//")"//nl// &
+                "        return "//primal//"("//args//")"//nl// &
+                nl// &
+                "    @staticmethod"//nl// &
+                "    def backward(ctx, *cotangent):"//nl// &
+                "        "//args//", = ctx.saved_tensors"//nl// &
+                "        adjoint = "//vjp//"("//args//", *cotangent)"//nl// &
+                "        return ("//adjoints//")"//nl// &
+                nl//nl// &
+                "def "//name//"("//args//"):"//nl// &
+                "    return "//primal//"_function.apply("//args//")"//nl)
+        end if
+        source = b%to_str()
+        ok = .true.
+    end function emit_python_grad
+
+    !> The reverse-derivative kernel takes the primal arguments, then one
+    !> adjoint per primal output, and returns one adjoint per primal argument.
+    subroutine check_grad_pair(primal_spec, vjp_spec, backend, ok, message)
+        type(kernel_emit_spec_t), intent(in) :: primal_spec, vjp_spec
+        integer, intent(in) :: backend
+        logical, intent(out) :: ok
+        character(:), allocatable, intent(out) :: message
+        character(:), allocatable :: lang
+        integer :: n_args, n_outputs, k
+
+        lang = backend_name(backend)
+        n_args = size(primal_spec%args)
+        n_outputs = size(primal_spec%outputs)
+        ok = .false.
+        message = ""
+        if (vjp_spec%precision /= primal_spec%precision) then
+            message = "kernel emitter: "//lang//" gradient precision differs from the primal"
+            return
+        end if
+        if (chars(vjp_spec%name) == chars(primal_spec%name)) then
+            message = "kernel emitter: "//lang//" gradient needs a name other than the primal"
+            return
+        end if
+        if (size(vjp_spec%args) /= n_args + n_outputs) then
+            message = "kernel emitter: "//lang//" gradient takes the primal arguments "// &
+                "and one adjoint per primal output"
+            return
+        end if
+        do k = 1, n_args
+            if (chars(vjp_spec%args(k)) /= chars(primal_spec%args(k))) then
+                message = "kernel emitter: "//lang//" gradient argument differs from "// &
+                    "the primal: "//chars(vjp_spec%args(k))
+                return
+            end if
+        end do
+        if (size(vjp_spec%outputs) /= n_args) then
+            message = "kernel emitter: "//lang//" gradient returns one adjoint per "// &
+                "primal argument"
+            return
+        end if
+        ok = .true.
+    end subroutine check_grad_pair
+
+    function emit_python_source(ir, spec, backend, grad_of, bare) result(source)
         type(kernel_ir_t), intent(in) :: ir
         type(kernel_emit_spec_t), intent(in) :: spec
         integer, intent(in) :: backend
         character(*), intent(in), optional :: grad_of
+        !> Only the def, for a second function in a module that has its header.
+        logical, intent(in), optional :: bare
         type(str_t) :: source
         type(strbuf_t) :: b
         character(:), allocatable :: rhs, producer, message
@@ -1061,7 +1236,10 @@ contains
         logical, allocatable :: skip_nodes(:)
         integer, allocatable :: use_counts(:)
         integer :: k, precision
+        logical :: header
 
+        header = .not. present(grad_of)
+        if (present(bare)) header = header .and. .not. bare
         precision = PRECISION_REAL64
         if (backend == BACKEND_WARP) precision = spec%precision
         call count_ir_uses(ir, use_counts)
@@ -1074,12 +1252,18 @@ contains
             ! Appended to the primal module, which carries the header.
             call b%append("@wp.func_grad("//grad_of//")")
             call b%newline()
-        else
+        else if (header) then
             call b%append("# Generated by "//producer//". Do not edit.")
             call b%newline()
             call append_provenance(b, spec, "#")
         end if
-        if (backend == BACKEND_JAX) then
+        if (backend == BACKEND_TORCH .and. header) then
+            call b%append("import torch")
+            call b%newline()
+            call b%newline()
+            call b%newline()
+        end if
+        if (backend == BACKEND_JAX .and. header) then
             call b%append("import jax")
             call b%newline()
             call b%append('jax.config.update("jax_enable_x64", True)')
@@ -1177,6 +1361,8 @@ contains
             reserved = backend == BACKEND_JAX
         case ("wp", "warp")
             reserved = backend == BACKEND_WARP
+        case ("torch")
+            reserved = backend == BACKEND_TORCH
         case default
             reserved = .false.
         end select
@@ -1186,7 +1372,7 @@ contains
         integer, intent(in) :: backend
 
         python_family = backend == BACKEND_PYTHON .or. backend == BACKEND_JAX .or. &
-            backend == BACKEND_WARP
+            backend == BACKEND_WARP .or. backend == BACKEND_TORCH
     end function python_family
 
     pure function python_module(backend) result(name)
@@ -1197,6 +1383,8 @@ contains
             name = "jnp"
         else if (backend == BACKEND_WARP) then
             name = "wp"
+        else if (backend == BACKEND_TORCH) then
+            name = "torch"
         else
             name = "numpy"
         end if
@@ -2440,10 +2628,10 @@ contains
             message = "kernel emitter: "//lang//" emitter takes no device target"
             return
         end if
-        if (backend == BACKEND_WARP) then
+        if (backend == BACKEND_WARP .or. backend == BACKEND_TORCH) then
             if (spec%precision == PRECISION_MIXED) then
-                message = "kernel emitter: Warp emitter supports real64 and real32, "// &
-                    "not mixed precision"
+                message = "kernel emitter: "//lang//" emitter supports real64 and "// &
+                    "real32, not mixed precision"
                 return
             end if
         else if (spec%precision /= PRECISION_REAL64) then
@@ -2624,11 +2812,11 @@ contains
             if (python_family(backend) .and. ir%nodes(index)%n_operands > 2) then
                 ! maximum/minimum are binary: nest them left to right.
                 operand = ir%operands(ir%nodes(index)%first_operand)
-                text = operand_reference(ir, operand, temps, backend, precision)
+                text = function_operand(ir, operand, temps, backend, precision)
                 do k = 2, ir%nodes(index)%n_operands
                     operand = ir%operands(ir%nodes(index)%first_operand + k - 1)
                     text = name//"("//text//", "// &
-                        operand_reference(ir, operand, temps, backend, precision)//")"
+                        function_operand(ir, operand, temps, backend, precision)//")"
                 end do
                 ok = .true.
                 return
@@ -2656,7 +2844,7 @@ contains
                     integer_order_function(chars(ir%nodes(index)%name))) then
                     call b%append(integer_order_text(ir, operand))
                 else
-                    call b%append(operand_reference(ir, operand, temps, backend, &
+                    call b%append(function_operand(ir, operand, temps, backend, &
                         precision))
                 end if
             end do
@@ -2669,6 +2857,23 @@ contains
         end select
         ok = .true.
     end function render_node
+
+    !> Operand of a function call. torch functions refuse Python numbers, so a
+    !> literal or constant operand becomes a 0-d tensor, which promotes to the
+    !> dtype and device of the other operands.
+    function function_operand(ir, operand, temps, backend, precision) result(text)
+        type(kernel_ir_t), intent(in) :: ir
+        integer, intent(in) :: operand, backend, precision
+        type(str_t), intent(in) :: temps(:)
+        character(:), allocatable :: text
+
+        text = operand_reference(ir, operand, temps, backend, precision)
+        if (backend /= BACKEND_TORCH) return
+        select case (ir%nodes(operand)%operation)
+        case (IR_LITERAL, IR_CONSTANT)
+            text = "torch.as_tensor("//text//")"
+        end select
+    end function function_operand
 
     !> `a` where `l <relation> r` holds, otherwise `b`. Both values are
     !> earlier nodes and already evaluated: this selects a value, not a region.
@@ -2925,6 +3130,9 @@ contains
         else if (backend == BACKEND_WARP) then
             text = "wp."//warp_function_spelling(name)
             return
+        else if (backend == BACKEND_TORCH) then
+            text = "torch."//torch_function_spelling(name)
+            return
         else if (python_family(backend)) then
             text = python_module(backend)//"."//python_function_spelling(name)
             return
@@ -3002,6 +3210,18 @@ contains
         end select
     end function warp_function_spelling
 
+    !> PyTorch spelling of a canonical function: the NumPy names, which torch
+    !> aliases, plus erf and erfc. Gamma stays refused.
+    pure function torch_function_spelling(name) result(text)
+        character(*), intent(in) :: name
+        character(:), allocatable :: text
+
+        select case (name)
+        case ("erf", "erfc"); text = name
+        case default; text = python_function_spelling(name)
+        end select
+    end function torch_function_spelling
+
     logical function supported_function(name, backend)
         character(*), intent(in) :: name
         integer, intent(in) :: backend
@@ -3013,6 +3233,11 @@ contains
         end if
         if (backend == BACKEND_WARP) then
             supported_function = len(warp_function_spelling(name)) > 0 .or. &
+                select_function(name)
+            return
+        end if
+        if (backend == BACKEND_TORCH) then
+            supported_function = len(torch_function_spelling(name)) > 0 .or. &
                 select_function(name)
             return
         end if
@@ -3094,7 +3319,8 @@ contains
         integer, intent(in) :: backend
 
         supported_constant = name == "pi" .or. name == "e"
-        if (python_family(backend) .and. backend /= BACKEND_WARP) &
+        if (python_family(backend) .and. backend /= BACKEND_WARP .and. &
+            backend /= BACKEND_TORCH) &
             supported_constant = supported_constant .or. name == "i"
     end function supported_constant
 
@@ -3321,6 +3547,8 @@ contains
             name = "JAX"
         else if (backend == BACKEND_WARP) then
             name = "Warp"
+        else if (backend == BACKEND_TORCH) then
+            name = "PyTorch"
         else
             name = "Fortran"
         end if

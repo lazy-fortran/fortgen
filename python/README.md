@@ -15,8 +15,10 @@ print(k.emit_fortran())
 ```
 
 `k.emit_cuda()` and `k.emit_warp()` emit the same kernel as a CUDA device
-function and as a Warp `@wp.func`. `k.emit_warp(gradient=True)` adds a
-`@wp.func_grad` built from `k.vjp()`, the reverse derivative from `sympy.diff`,
-which `wp.Tape` uses instead of differentiating the `@wp.func`.
+function and as a Warp `@wp.func`. `k.emit_jax()` and `k.emit_torch()` emit
+it for JAX and PyTorch. With `gradient=True`, each of `emit_jax`, `emit_torch`
+and `emit_warp` builds the framework's custom gradient (`jax.custom_vjp`,
+`torch.autograd.Function`, `@wp.func_grad`) from `k.vjp()`, the reverse
+derivative from `sympy.diff`, so the framework uses the exact derivative.
 
 Set `FORTGEN_CODEGEN` to override the executable command.

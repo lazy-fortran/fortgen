@@ -1,11 +1,13 @@
 program test_warp_emitter
-    !! Structure and refusal checks of the Warp backend. Executed values and
-    !! tape gradients are checked separately by test_warp_kernel.py, which
-    !! needs Warp.
+    !! Structure and refusal checks of the Warp and PyTorch backends and of
+    !! the Warp, JAX and PyTorch gradient modules. Executed values and
+    !! gradients are checked by test_warp_kernel.py, test_jax_kernel.py and
+    !! test_torch_kernel.py, which need those packages.
     use fortgen_ir_text, only: read_kernel_ir_file
     use fortgen_kernel_ir, only: kernel_ir_t
     use fortgen_kernel_emit, only: kernel_emit_spec_t, emit_warp_kernel_ir, &
-        emit_warp_batch_ir, emit_warp_grad_ir, emit_jax_kernel_ir, TARGET_DEFAULT, TARGET_CUDA, &
+        emit_warp_batch_ir, emit_warp_grad_ir, emit_jax_kernel_ir, emit_jax_grad_ir, &
+        emit_torch_kernel_ir, emit_torch_grad_ir, TARGET_DEFAULT, TARGET_CUDA, &
         PRECISION_REAL32, PRECISION_MIXED
     use fortgen_string, only: str, str_t, chars
     implicit none
@@ -164,6 +166,50 @@ program test_warp_emitter
     source = emit_warp_grad_ir(primal, primal_spec, vjp, changed, ok, message)
     call require(.not. ok .and. index(message, "one adjoint per primal argument") > 0, &
         "missing argument adjoint accepted")
+
+    text = chars(emit_checked_torch(ir, spec))
+    call require(index(text, "import torch") > 0 .and. &
+        index(text, "def warp_kernel(k, n, iota, sigma, z):") > 0, "torch module header")
+    call require(index(text, "torch.arctan2(z, k)") > 0 .and. &
+        index(text, "torch.maximum(torch.maximum(z, k), n)") > 0, "torch functions")
+    call require(index(text, "numpy") == 0 .and. index(text, "jnp") == 0 .and. &
+        index(text, "wp.") == 0, "foreign module in torch source")
+    source = emit_torch_kernel_ir(imaginary, imaginary_spec, ok, message)
+    call require(.not. ok, "torch accepted the imaginary unit")
+    changed = spec
+    changed%args(1) = str("torch")
+    source = emit_torch_kernel_ir(ir, changed, ok, message)
+    call require(.not. ok .and. index(message, "reserved in PyTorch") > 0, &
+        "argument named torch accepted")
+
+    source = emit_jax_grad_ir(primal, primal_spec, vjp, vjp_spec, ok, message)
+    call require(ok, message)
+    text = chars(source)
+    call require(index(text, "@jax.custom_vjp"//new_line("a")//"def warp_grad(x, y):") > 0, &
+        "missing custom_vjp function")
+    call require(index(text, "def _warp_grad(x, y):") > 0 .and. &
+        index(text, "def _warp_grad_vjp(x, y, adj_g, adj_h):") > 0, "private primal and vjp")
+    call require(index(text, "warp_grad.defvjp(_warp_grad_fwd, _warp_grad_bwd)") > 0, &
+        "custom_vjp rules not registered")
+    call require(index(text, "import jax"//new_line("a"), back=.true.) == &
+        index(text, "import jax"//new_line("a")), "jax imported twice")
+    source = emit_torch_grad_ir(primal, primal_spec, vjp, vjp_spec, ok, message)
+    call require(ok, message)
+    text = chars(source)
+    call require(index(text, "class _warp_grad_function(torch.autograd.Function):") > 0 &
+        .and. index(text, "    return _warp_grad_function.apply(x, y)") > 0, &
+        "missing autograd.Function")
+    call require(index(text, "import torch"//new_line("a"), back=.true.) == &
+        index(text, "import torch"//new_line("a")), "torch imported twice")
+    changed = vjp_spec
+    changed%args(1) = str("y")
+    changed%args(2) = str("x")
+    source = emit_jax_grad_ir(primal, primal_spec, vjp, changed, ok, message)
+    call require(.not. ok .and. index(message, "JAX gradient argument differs") > 0, &
+        "reordered JAX gradient arguments accepted")
+    source = emit_torch_grad_ir(primal, primal_spec, vjp, changed, ok, message)
+    call require(.not. ok .and. index(message, "PyTorch gradient argument differs") > 0, &
+        "reordered PyTorch gradient arguments accepted")
     write(*, "(a)") "test_warp_emitter: all checks passed"
 
 contains
@@ -179,6 +225,17 @@ contains
         call require(emitted, why)
         source_text = chars(source)
     end function emit
+
+    function emit_checked_torch(graph, settings) result(emitted)
+        type(kernel_ir_t), intent(in) :: graph
+        type(kernel_emit_spec_t), intent(in) :: settings
+        type(str_t) :: emitted
+        logical :: done
+        character(:), allocatable :: why
+
+        emitted = emit_torch_kernel_ir(graph, settings, done, why)
+        call require(done, why)
+    end function emit_checked_torch
 
     subroutine require(condition, why)
         logical, intent(in) :: condition

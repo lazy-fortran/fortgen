@@ -5,7 +5,8 @@ program fortgen_codegen
     use fortgen_kernel_emit, only: kernel_emit_spec_t, emit_fortran_kernel_ir, &
         emit_cuda_device_ir, emit_cuda_batch_ir, emit_python_kernel_ir, &
         emit_metal_device_ir, emit_jax_kernel_ir, emit_fortran_batch_ir, emit_jax_batch_ir, &
-        emit_warp_kernel_ir, emit_warp_batch_ir, emit_warp_grad_ir, TARGET_CUDA, TARGET_METAL, TARGET_DEFAULT
+        emit_warp_kernel_ir, emit_warp_batch_ir, emit_warp_grad_ir, emit_torch_kernel_ir, &
+        emit_jax_grad_ir, emit_torch_grad_ir, TARGET_CUDA, TARGET_METAL, TARGET_DEFAULT
     use fortgen_string, only: str_t, chars
     implicit none
 
@@ -21,13 +22,13 @@ program fortgen_codegen
     backend = ""
     narg = command_argument_count()
     if (narg >= 1) call get_command_argument(1, backend)
-    ! warp-grad reads the reverse-derivative kernel as a second input.
+    ! The -grad backends read the reverse-derivative kernel as a second input.
     first_output = 3
-    if (trim(backend) == "warp-grad") first_output = 4
+    if (is_grad(trim(backend))) first_output = 4
     if (narg < first_output - 1 .or. narg > first_output) then
         write(error_unit, "(a)") "usage: fortgen-codegen fortran|fortran-batch|cuda|cuda-batch|metal|python|jax|jax-batch|"// &
-            "warp|warp-batch INPUT [OUTPUT]"
-        write(error_unit, "(a)") "       fortgen-codegen warp-grad INPUT VJP_INPUT [OUTPUT]"
+            "warp|warp-batch|torch INPUT [OUTPUT]"
+        write(error_unit, "(a)") "       fortgen-codegen jax-grad|torch-grad|warp-grad INPUT VJP_INPUT [OUTPUT]"
         error stop 2
     end if
     call get_command_argument(2, input_path)
@@ -69,17 +70,27 @@ program fortgen_codegen
     case ("warp-batch")
         spec%target = TARGET_DEFAULT
         source = emit_warp_batch_ir(ir, spec, ok, message)
-    case ("warp-grad")
+    case ("torch")
+        spec%target = TARGET_DEFAULT
+        source = emit_torch_kernel_ir(ir, spec, ok, message)
+    case ("jax-grad", "torch-grad", "warp-grad")
         call get_command_argument(3, vjp_path)
         call read_kernel_ir_file(trim(vjp_path), vjp_ir, vjp_spec, ok, message)
         if (ok) then
             spec%target = TARGET_DEFAULT
             vjp_spec%target = TARGET_DEFAULT
-            source = emit_warp_grad_ir(ir, spec, vjp_ir, vjp_spec, ok, message)
+            select case (trim(backend))
+            case ("jax-grad")
+                source = emit_jax_grad_ir(ir, spec, vjp_ir, vjp_spec, ok, message)
+            case ("torch-grad")
+                source = emit_torch_grad_ir(ir, spec, vjp_ir, vjp_spec, ok, message)
+            case default
+                source = emit_warp_grad_ir(ir, spec, vjp_ir, vjp_spec, ok, message)
+            end select
         end if
     case default
         write(error_unit, "(a)") "fortgen-codegen: backend must be fortran, fortran-batch, cuda, cuda-batch, "// &
-            "metal, python, jax, jax-batch, warp, warp-batch or warp-grad"
+            "metal, python, jax, jax-batch, jax-grad, warp, warp-batch, warp-grad, torch or torch-grad"
         error stop 2
     end select
     if (.not. ok) then
@@ -98,4 +109,10 @@ program fortgen_codegen
         write(unit, "(a)", advance="no") chars(source)
         close(unit)
     end if
+contains
+
+    logical function is_grad(name)
+        character(*), intent(in) :: name
+        is_grad = name == "jax-grad" .or. name == "torch-grad" .or. name == "warp-grad"
+    end function is_grad
 end program fortgen_codegen

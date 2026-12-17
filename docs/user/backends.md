@@ -1,6 +1,6 @@
-title: Fortran, CUDA, JAX and Warp
+title: Fortran, CUDA, JAX, PyTorch and Warp
 
-The kernel \(g\), \(dg\) of the [user guide](|url|/page/user/index.html) through four backends.
+The kernel \(g\), \(dg\) of the [user guide](|url|/page/user/index.html) through five backends.
 
 # Fortran
 
@@ -39,6 +39,21 @@ The function accepts `jax.jit`, `jax.vmap` and `jax.grad`. Outputs come back as
 a tuple in `out` order. The `python` backend emits the same function with
 `numpy` in place of `jax.numpy`.
 
+# PyTorch
+
+```sh
+fortgen-codegen torch gauss.fgir gauss_torch.py
+```
+
+```python
+{!build/doc-media/gauss_torch.py!}
+```
+
+The function takes tensors on any device, in float64 or float32, and returns a
+tensor or a tuple in `out` order. Literals are Python floats, so they take the
+dtype of the tensors. A literal argument of a torch function becomes a 0-d
+tensor. `torch.autograd` differentiates the operations.
+
 # Warp
 
 ```sh
@@ -58,10 +73,12 @@ typed as `wp.float64`, or `wp.float32` with
 `precision real32`. Warp has no inverse hyperbolic or gamma function and no
 complex scalar, so kernels that use them are refused.
 
-## Custom gradient
+# Custom gradients
 
 ```sh
-fortgen-codegen warp-grad gauss.fgir gauss_vjp.fgir gauss_warp.py
+fortgen-codegen jax-grad   gauss.fgir gauss_vjp.fgir gauss_jax.py
+fortgen-codegen torch-grad gauss.fgir gauss_vjp.fgir gauss_torch.py
+fortgen-codegen warp-grad  gauss.fgir gauss_vjp.fgir gauss_warp.py
 ```
 
 `gauss_vjp.fgir` is the reverse derivative as a second kernel. Its arguments
@@ -70,8 +87,17 @@ are one adjoint per argument, in argument order:
 
 $$\bar x_i = \sum_j \bar y_j \, \frac{\partial y_j}{\partial x_i}.$$
 
-The emitted module holds the `@wp.func` and a `@wp.func_grad(gauss)` that adds
-each $\bar x_i$ to `wp.adjoint[x_i]`. `wp.Tape` then uses this derivative
-instead of differentiating the `@wp.func`. The frontend computes it
-symbolically, for example `kernel(...).vjp()` in the Python package with
-`sympy.diff`, so the tape gets the exact, simplified derivative.
+Each framework then uses this derivative instead of differentiating the
+primal function:
+
+| Backend | `gauss` in the module | Reverse rule |
+|---|---|---|
+| `jax-grad` | `jax.custom_vjp` function | `_gauss_bwd` calls the reverse kernel |
+| `torch-grad` | function applying a `torch.autograd.Function` | its `backward` calls the reverse kernel |
+| `warp-grad` | `@wp.func` | `@wp.func_grad(gauss)` adds each $\bar x_i$ to `wp.adjoint[x_i]` |
+
+In JAX and PyTorch, the adjoint of an argument broadcast against the others is
+summed back to that argument's shape. The PyTorch arguments are tensors. The
+frontend computes the reverse kernel symbolically, for example
+`kernel(...).vjp()` in the Python package with `sympy.diff`, so the framework
+gets the exact, simplified derivative.

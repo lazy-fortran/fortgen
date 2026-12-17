@@ -100,3 +100,59 @@ def run(xs: wp.array(dtype=wp.float64), ys: wp.array(dtype=wp.float64),
                           (xs.grad.numpy()[i], fx(xv[i], yv[i])),
                           (ys.grad.numpy()[i], fy(xv[i], yv[i]))):
             assert math.isclose(got, want, rel_tol=1e-14, abs_tol=1e-14)
+
+
+def _fixture():
+    x, y = sp.symbols("x y", real=True)
+    expression = sp.sin(x*y)/(1 + x**2) + sp.exp(-y)*x**3
+    return x, y, expression
+
+
+@pytest.mark.parametrize("gradient", [False, True])
+def test_sympy_to_jax_values_and_gradient(gradient):
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+
+    x, y, expression = _fixture()
+    source = kernel({"f": expression}, args=[x, y],
+                    name="jax_fixture").emit_jax(gradient=gradient)
+    assert ("@jax.custom_vjp" in source) == gradient
+    namespace = {}
+    exec(compile(source, "jax_fixture.py", "exec"), namespace)
+    leaf = namespace["jax_fixture"]
+    xv = jnp.array([-1.25, 0.5, 2.0])
+    yv = jnp.array([0.75, -0.5, 1.5])
+    gx, gy = jax.vmap(jax.grad(leaf, argnums=(0, 1)))(xv, yv)
+    f = sp.lambdify((x, y), expression, "math")
+    fx = sp.lambdify((x, y), sp.diff(expression, x), "math")
+    fy = sp.lambdify((x, y), sp.diff(expression, y), "math")
+    values = leaf(xv, yv)
+    for i in range(3):
+        a, b = float(xv[i]), float(yv[i])
+        for got, want in ((values[i], f(a, b)), (gx[i], fx(a, b)), (gy[i], fy(a, b))):
+            assert math.isclose(float(got), want, rel_tol=1e-14, abs_tol=1e-14)
+
+
+@pytest.mark.parametrize("gradient", [False, True])
+def test_sympy_to_torch_values_and_gradient(gradient):
+    torch = pytest.importorskip("torch")
+
+    x, y, expression = _fixture()
+    source = kernel({"f": expression}, args=[x, y],
+                    name="torch_fixture").emit_torch(gradient=gradient)
+    assert ("torch.autograd.Function" in source) == gradient
+    namespace = {}
+    exec(compile(source, "torch_fixture.py", "exec"), namespace)
+    leaf = namespace["torch_fixture"]
+    xs = torch.tensor([-1.25, 0.5, 2.0], dtype=torch.float64, requires_grad=True)
+    ys = torch.tensor([0.75, -0.5, 1.5], dtype=torch.float64, requires_grad=True)
+    values = leaf(xs, ys)
+    values.sum().backward()
+    f = sp.lambdify((x, y), expression, "math")
+    fx = sp.lambdify((x, y), sp.diff(expression, x), "math")
+    fy = sp.lambdify((x, y), sp.diff(expression, y), "math")
+    for i in range(3):
+        a, b = float(xs[i].detach()), float(ys[i].detach())
+        for got, want in ((values[i], f(a, b)), (xs.grad[i], fx(a, b)),
+                          (ys.grad[i], fy(a, b))):
+            assert math.isclose(float(got), want, rel_tol=1e-14, abs_tol=1e-14)

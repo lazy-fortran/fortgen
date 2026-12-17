@@ -395,6 +395,11 @@ if(FORTGEN_BUILD_TESTING)
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/test_warp_kernel.py
                 $<TARGET_FILE:fortgen-codegen> ${CMAKE_CURRENT_SOURCE_DIR}/test)
         set_tests_properties(warp_kernel PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME torch_kernel
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test/test_torch_kernel.py
+                $<TARGET_FILE:fortgen-codegen> ${CMAKE_CURRENT_SOURCE_DIR}/test)
+        set_tests_properties(torch_kernel PROPERTIES SKIP_RETURN_CODE 77)
     endif()
     foreach(precision real64 real32 mixed)
         configure_file(test/device/batch.fgir.in
