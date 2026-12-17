@@ -118,6 +118,8 @@ derivative instead of fortad differentiating the generated expression again.
 `gauss_rule.f90` holds `gauss_jvp`, `gauss_vjp` and `gauss_adjoint`, which
 adds the reverse derivative to the input adjoints as fortad's rules require.
 Its header gives the rule for `fortad --call-rule` and for
-`fad_add_call_rule`. `kernel(...).emit_fortad_rule()` in the Python package
+`fad_add_call_rule`, with one intent per argument (`in` for the kernel's
+arguments, `out` for its outputs), so that fortad can differentiate calls of
+the kernel also inside loops. `kernel(...).emit_fortad_rule()` in the Python package
 builds both derivative kernels with `sympy.diff`.
 

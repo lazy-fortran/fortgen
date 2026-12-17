@@ -1196,7 +1196,7 @@ contains
         type(str_t) :: source, jvp_source, vjp_source
         type(kernel_emit_spec_t) :: jvp_fortran, vjp_fortran
         character(:), allocatable :: name, tangent, adjoint, args, seeds, adjoints
-        character(:), allocatable :: rule, line
+        character(:), allocatable :: rule, line, intents
         character(len=1), parameter :: nl = new_line("a")
         integer :: k, n_args, n_outputs
 
@@ -1261,7 +1261,18 @@ contains
             if (k < n_args) adjoint = adjoint//", "
         end do
         adjoint = adjoint//")"
-        rule = name//":"//chars(str(n_args + n_outputs))//":"//tangent//"|"//adjoint
+        ! One intent per actual argument, so fortad can place the call anywhere,
+        ! also inside loops.
+        intents = ""
+        do k = 1, n_args + n_outputs
+            if (k > 1) intents = intents//","
+            if (k <= n_args) then
+                intents = intents//"in"
+            else
+                intents = intents//"out"
+            end if
+        end do
+        rule = name//":"//intents//":"//tangent//"|"//adjoint
 
         args = ""
         do k = 1, n_args
@@ -1279,8 +1290,7 @@ contains
 
         line = "! fortad rule for calls of "//name//":"//nl// &
             "!   fortad --call-rule '"//rule//"'"//nl// &
-            "!   call fad_add_call_rule("""//name//""", "// &
-            chars(str(n_args + n_outputs))//", &"//nl// &
+            "!   call fad_add_call_rule("""//name//""", intents="""//intents//""", &"//nl// &
             "!       tangent=[character(len=256) :: """//tangent//"""], &"//nl// &
             "!       adjoint=[character(len=256) :: """//adjoint//"""])"//nl//nl
         ! The rule lines stay whole so they can be copied; the wrapper is wrapped.

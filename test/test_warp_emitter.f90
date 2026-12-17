@@ -217,7 +217,7 @@ program test_warp_emitter
         message)
     call require(ok, message)
     text = chars(source)
-    call require(index(text, "!   fortad --call-rule 'warp_grad:4:call warp_grad_jvp($1, $2, "// &
+    call require(index(text, "!   fortad --call-rule 'warp_grad:in,in,out,out:call warp_grad_jvp($1, $2, "// &
         "$1d, $2d, $3d, $4d)|call warp_grad_adjoint($1, $2, $3b, $4b, $1b, $2b)'") > 0, &
         "fortad rule line")
     call require(index(text, "    adj_x = adj_x + fortgen_increment(1)") > 0, &

@@ -167,7 +167,7 @@ def test_sympy_fortad_rule_compiles_and_matches_diff(tmp_path):
     x, y, expression = _fixture()
     k = kernel({"f": expression}, args=[x, y], name="rule_fixture")
     rule = k.emit_fortad_rule()
-    assert "fortad --call-rule 'rule_fixture:3:call rule_fixture_jvp($1, $2, $1d, $2d, $3d)" in rule
+    assert "fortad --call-rule 'rule_fixture:in,in,out:call rule_fixture_jvp($1, $2, $1d, $2d, $3d)" in rule
     (tmp_path/"rule.f90").write_text(rule)
     (tmp_path/"driver.f90").write_text(
         "program driver\n"
