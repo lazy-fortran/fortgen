@@ -64,14 +64,16 @@ subroutine gauss(x, s, g, dg)
     implicit none
     real(real64), intent(in) :: x, s
     real(real64), intent(out) :: g, dg
-    real(real64) :: inv_s_sq, neg_half_x_sq_inv_s_sq, exp_val, neg_x_inv_s_sq_exp_val
+    real(real64) :: inv_s, inv_s_sq, neg_half_x_sq_inv_s_sq, exp_val, &
+        dg_neg_x_inv_s_sq_exp_val
 
-    inv_s_sq = (1.0_real64 / s) * (1.0_real64 / s)
+    inv_s = 1.0_real64 / s
+    inv_s_sq = inv_s * inv_s
     neg_half_x_sq_inv_s_sq = (-0.5_real64) * x * x * inv_s_sq
     exp_val = exp(neg_half_x_sq_inv_s_sq)
-    neg_x_inv_s_sq_exp_val = (-1.0_real64) * x * inv_s_sq * exp_val
+    dg_neg_x_inv_s_sq_exp_val = (-1.0_real64) * x * inv_s_sq * exp_val
     g = exp_val
-    dg = neg_x_inv_s_sq_exp_val
+    dg = dg_neg_x_inv_s_sq_exp_val
 end subroutine gauss
 ```
 
