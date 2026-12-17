@@ -1,6 +1,6 @@
 name = "fortgen"
 version = "0.2.0"
-description = "Fortran, CUDA and JAX kernels generated from one scalar kernel IR"
+description = "Fortran, CUDA, JAX and Warp kernels generated from one scalar kernel IR"
 author = "krystophny"
 license = "MIT"
 
@@ -81,6 +81,11 @@ source-dir = "test"
 main = "test_jax_emitter.f90"
 
 [[test]]
+name = "test_warp_emitter"
+source-dir = "test"
+main = "test_warp_emitter.f90"
+
+[[test]]
 name = "test_metal_emitter"
 source-dir = "test"
 main = "test_metal_emitter.f90"
@@ -133,7 +138,7 @@ role = "test-fixture"
 
 [extra.fdoc]
 project = "fortgen"
-summary = "Fortran, CUDA and JAX kernels generated from one scalar kernel IR"
+summary = "Fortran, CUDA, JAX and Warp kernels generated from one scalar kernel IR"
 project_github = "https://github.com/lazy-fortran/fortgen"
 license = "MIT"
 src_dir = ["./src"]

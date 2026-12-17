@@ -1,5 +1,5 @@
 module fortgen_kernel_emit
-    !! Fortran, CUDA, Metal, Python and JAX source of one kernel IR, as a leaf
+    !! Fortran, CUDA, Metal, Python, JAX and Warp source of one kernel IR, as a leaf
     !! function for one point or as a batch over many points.
     use, intrinsic :: iso_fortran_env, only: real32, real64
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
@@ -38,6 +38,7 @@ module fortgen_kernel_emit
     public :: emit_fortran_kernel_ir, emit_cuda_device_ir, emit_python_kernel_ir
     public :: emit_jax_kernel_ir, emit_fortran_batch_ir, emit_jax_batch_ir
     public :: emit_cuda_batch_ir, emit_metal_device_ir
+    public :: emit_warp_kernel_ir, emit_warp_batch_ir
     public :: TARGET_DEFAULT, TARGET_FORTRAN_CPU
     public :: TARGET_FORTRAN_OPENMP_TARGET, TARGET_FORTRAN_OPENACC
     public :: TARGET_FORTRAN_OPENMP_TARGET_AND_OPENACC, TARGET_CUDA
@@ -59,6 +60,7 @@ module fortgen_kernel_emit
     integer, parameter :: BACKEND_PYTHON = 3
     integer, parameter :: BACKEND_METAL = 4
     integer, parameter :: BACKEND_JAX = 5
+    integer, parameter :: BACKEND_WARP = 6
 
     type :: kernel_emission_policy_t
         integer :: small_power_limit = 3
@@ -89,7 +91,7 @@ module fortgen_kernel_emit
         type(str_t) :: generator
         type(str_t) :: generator_revision
         type(str_t) :: regenerate_command
-        !! Python and JAX backends only: optional docstring of the emitted
+        !! Python, JAX and Warp backends only: optional docstring of the emitted
         !! function.
         type(str_t) :: docstring
         !> Batch emitters only: group arrays and uniform arguments.
@@ -850,6 +852,146 @@ contains
         source = emit_python_source(prepared, spec, BACKEND_JAX)
     end function emit_jax_kernel_ir
 
+    !> Emit a Warp `@wp.func` leaf with typed arguments that returns one value,
+    !> or a tuple in declared output order. Warp kernels call it per point,
+    !> and `wp.Tape` differentiates through it. Precision real64 or real32.
+    function emit_warp_kernel_ir(ir, spec, ok, message) result(source)
+        type(kernel_ir_t), intent(in) :: ir
+        type(kernel_emit_spec_t), intent(in) :: spec
+        logical, intent(out) :: ok
+        character(:), allocatable, intent(out) :: message
+        type(str_t) :: source
+        type(kernel_ir_t) :: prepared
+
+        call validate(ir, spec, BACKEND_WARP, ok, message)
+        if (.not. ok) then
+            source = str("")
+            return
+        end if
+        call apply_emission_policy(ir, spec%policy, prepared, ok, message)
+        if (.not. ok) then
+            source = str("")
+            return
+        end if
+        source = emit_python_source(prepared, spec, BACKEND_WARP)
+    end function emit_warp_kernel_ir
+
+    !> Emit the Warp leaf and the `@wp.kernel` `name_batch(groups..., uniforms...)`
+    !> with one thread per point. Groups are arrays in layout order, of shape
+    !> (n, width) or (n,), read and written at row `wp.tid()`, and uniforms
+    !> are scalars. Launch it with `wp.launch(name_batch, dim=n, ...)`.
+    function emit_warp_batch_ir(ir, spec, ok, message) result(source)
+        type(kernel_ir_t), intent(in) :: ir
+        type(kernel_emit_spec_t), intent(in) :: spec
+        logical, intent(out) :: ok
+        character(:), allocatable, intent(out) :: message
+        type(str_t) :: source, leaf
+        type(strbuf_t) :: b
+        type(batch_layout_t) :: layout
+        character(:), allocatable :: name, scalar
+        character(len=64), allocatable :: reserved(:)
+        integer :: g, j, k
+        logical :: first
+
+        source = str("")
+        call check_batch_spec(ir, spec, BACKEND_WARP, ok, message)
+        if (.not. ok) return
+        name = chars(spec%name)
+        ! The kernel binds the outputs to locals, so no group, index or
+        ! callee may share an output name.
+        allocate (reserved(size(spec%outputs) + 5))
+        reserved(1:5) = [character(len=64) :: "batch_i", "wp", "warp", name, &
+            name//"_batch"]
+        do k = 1, size(spec%outputs)
+            reserved(5 + k) = chars(spec%outputs(k))
+            if (any(reserved(1:5) == chars(spec%outputs(k)))) then
+                ok = .false.
+                message = "kernel emitter: output name is reserved in the Warp batch: "// &
+                    chars(spec%outputs(k))
+                return
+            end if
+        end do
+        call validate_batch_layout(spec%layout, spec%args, spec%outputs, reserved, &
+            ok, message)
+        if (.not. ok) return
+        layout = spec%layout
+        do g = 1, size(layout%names)
+            if (python_reserved(chars(layout%names(g)), BACKEND_WARP)) then
+                ok = .false.
+                message = "kernel emitter: group name is reserved in Warp: "// &
+                    chars(layout%names(g))
+                return
+            end if
+        end do
+        leaf = emit_warp_kernel_ir(ir, spec, ok, message)
+        if (.not. ok) return
+        scalar = warp_scalar(spec%precision)
+
+        call b%append(chars(leaf))
+        call b%newline()
+        call b%newline()
+        call b%append("@wp.kernel")
+        call b%newline()
+        call b%append("def "//name//"_batch(")
+        first = .true.
+        do g = 1, size(layout%names)
+            if (.not. first) call b%append(", ")
+            first = .false.
+            call b%append(chars(layout%names(g))//": ")
+            if (layout%widths(g) == 0) then
+                call b%append("wp.array(dtype="//scalar//")")
+            else
+                call b%append("wp.array2d(dtype="//scalar//")")
+            end if
+        end do
+        do j = 1, size(spec%args)
+            if (layout%arg_group(j) /= 0) cycle
+            call b%append(", "//chars(spec%args(j))//": "//scalar)
+        end do
+        call b%append("):")
+        call b%newline()
+        call b%append("    batch_i = wp.tid()")
+        call b%newline()
+        call b%append("    ")
+        do k = 1, size(spec%outputs)
+            if (k > 1) call b%append(", ")
+            call b%append(chars(spec%outputs(k)))
+        end do
+        call b%append(" = "//name//"(")
+        do j = 1, size(spec%args)
+            if (j > 1) call b%append(", ")
+            g = layout%arg_group(j)
+            if (g == 0) then
+                call b%append(chars(spec%args(j)))
+            else
+                call b%append(element(g, layout%arg_column(j)))
+            end if
+        end do
+        call b%append(")")
+        call b%newline()
+        do k = 1, size(spec%outputs)
+            call b%append("    "//element(layout%output_group(k), &
+                layout%output_column(k))//" = "//chars(spec%outputs(k)))
+            call b%newline()
+        end do
+        source = b%to_str()
+        ok = .true.
+
+    contains
+
+        function element(group, column) result(text)
+            integer, intent(in) :: group, column
+            character(:), allocatable :: text
+
+            if (layout%widths(group) == 0) then
+                text = chars(layout%names(group))//"[batch_i]"
+            else
+                text = chars(layout%names(group))//"[batch_i, "// &
+                    chars(str(column - 1))//"]"
+            end if
+        end function element
+    end function emit_warp_batch_ir
+
     function emit_python_source(ir, spec, backend) result(source)
         type(kernel_ir_t), intent(in) :: ir
         type(kernel_emit_spec_t), intent(in) :: spec
@@ -861,8 +1003,10 @@ contains
         logical :: ok
         logical, allocatable :: skip_nodes(:)
         integer, allocatable :: use_counts(:)
-        integer :: k
+        integer :: k, precision
 
+        precision = PRECISION_REAL64
+        if (backend == BACKEND_WARP) precision = spec%precision
         call count_ir_uses(ir, use_counts)
         call mark_fma_children(ir, spec%policy, use_counts, skip_nodes)
         temps = temporary_names(ir, spec, skip_nodes)
@@ -882,12 +1026,21 @@ contains
             call b%newline()
             call b%newline()
         end if
+        if (backend == BACKEND_WARP) then
+            call b%append("import warp as wp")
+            call b%newline()
+            call b%newline()
+            call b%newline()
+            call b%append("@wp.func")
+            call b%newline()
+        end if
         call b%append("def ")
         call b%append(chars(spec%name))
         call b%append("(")
         do k = 1, size(spec%args)
             if (k > 1) call b%append(", ")
             call b%append(chars(spec%args(k)))
+            if (backend == BACKEND_WARP) call b%append(": "//warp_scalar(precision))
         end do
         call b%append("):")
         call b%newline()
@@ -903,7 +1056,7 @@ contains
             if (.not. is_compound(ir%nodes(k)%operation)) cycle
             if (skip_nodes(k)) cycle
             rhs = render_node(ir, k, temps, backend, spec%policy, &
-                use_counts, PRECISION_REAL64, ok, message)
+                use_counts, precision, ok, message)
             if (.not. ok) error stop "validated kernel IR became unrenderable"
             rhs = unwrap(rhs)
             call b%append("    "//chars(temps(k))//" = "//rhs)
@@ -914,7 +1067,7 @@ contains
         do k = 1, size(ir%outputs)
             if (k > 1) call b%append(", ")
             call b%append(operand_reference(ir, ir%outputs(k), temps, &
-                backend, PRECISION_REAL64))
+                backend, precision))
         end do
         if (size(ir%outputs) > 1) call b%append(")")
         call b%newline()
@@ -950,6 +1103,8 @@ contains
             reserved = .true.
         case ("jax", "jnp")
             reserved = backend == BACKEND_JAX
+        case ("wp", "warp")
+            reserved = backend == BACKEND_WARP
         case default
             reserved = .false.
         end select
@@ -958,7 +1113,8 @@ contains
     pure logical function python_family(backend)
         integer, intent(in) :: backend
 
-        python_family = backend == BACKEND_PYTHON .or. backend == BACKEND_JAX
+        python_family = backend == BACKEND_PYTHON .or. backend == BACKEND_JAX .or. &
+            backend == BACKEND_WARP
     end function python_family
 
     pure function python_module(backend) result(name)
@@ -967,10 +1123,25 @@ contains
 
         if (backend == BACKEND_JAX) then
             name = "jnp"
+        else if (backend == BACKEND_WARP) then
+            name = "wp"
         else
             name = "numpy"
         end if
     end function python_module
+
+    !> Warp scalar type of a precision: every literal and argument carries it,
+    !> because Warp refuses arithmetic between float32 and float64.
+    pure function warp_scalar(precision) result(name)
+        integer, intent(in) :: precision
+        character(:), allocatable :: name
+
+        if (precision == PRECISION_REAL32) then
+            name = "wp.float32"
+        else
+            name = "wp.float64"
+        end if
+    end function warp_scalar
 
     subroutine prepare_fortran_ir(ir, spec, mapped_ir, mapped_spec, original_names, &
             emitted_names, changed_names, ok, message)
@@ -2179,7 +2350,8 @@ contains
         end do
     end function metal_reserved
 
-    !> Python and JAX specification checks: binary64 arithmetic, no device
+    !> Python, JAX and Warp specification checks: binary64 arithmetic (Warp
+    !> also binary32), no device
     !> target, no reserved names and a docstring that cannot end its literal.
     subroutine validate_python_spec(spec, backend, ok, message)
         type(kernel_emit_spec_t), intent(in) :: spec
@@ -2196,7 +2368,13 @@ contains
             message = "kernel emitter: "//lang//" emitter takes no device target"
             return
         end if
-        if (spec%precision /= PRECISION_REAL64) then
+        if (backend == BACKEND_WARP) then
+            if (spec%precision == PRECISION_MIXED) then
+                message = "kernel emitter: Warp emitter supports real64 and real32, "// &
+                    "not mixed precision"
+                return
+            end if
+        else if (spec%precision /= PRECISION_REAL64) then
             message = "kernel emitter: "//lang//" emitter supports only real64"
             return
         end if
@@ -2326,6 +2504,16 @@ contains
                 end do
                 call b%append(")")
                 text = chars(b%to_str())
+                ok = .true.
+                return
+            end if
+            if (backend == BACKEND_WARP) then
+                ! Warp's ** needs operands of one type: the literal exponent
+                ! is typed like the base and the power goes through wp.pow.
+                text = "wp.pow("//operand_reference(ir, operand, temps, backend, &
+                    precision)//", "//operand_reference(ir, &
+                    ir%operands(ir%nodes(index)%first_operand + 1), temps, backend, &
+                    precision)//")"
                 ok = .true.
                 return
             end if
@@ -2573,6 +2761,10 @@ contains
         character(:), allocatable :: text
 
         text = shortest_decimal(value, precision /= PRECISION_REAL64)
+        if (backend == BACKEND_WARP) then
+            text = warp_scalar(precision)//"("//text//")"
+            return
+        end if
         if (backend == BACKEND_FORTRAN) then
             if (precision == PRECISION_REAL32 .or. precision == PRECISION_MIXED) then
                 text = text//"_real32"
@@ -2591,7 +2783,13 @@ contains
         integer, intent(in) :: precision
         character(:), allocatable :: text
 
-        if (python_family(backend)) then
+        if (backend == BACKEND_WARP) then
+            if (name == "pi") then
+                text = literal_text(acos(-1.0_dp), backend, precision)
+            else
+                text = literal_text(exp(1.0_dp), backend, precision)
+            end if
+        else if (python_family(backend)) then
             select case (name)
             case ("pi"); text = python_module(backend)//".pi"
             case ("e");  text = python_module(backend)//".e"
@@ -2652,6 +2850,9 @@ contains
 
         if (backend == BACKEND_FORTRAN) then
             text = fortran_function_spelling(name)
+        else if (backend == BACKEND_WARP) then
+            text = "wp."//warp_function_spelling(name)
+            return
         else if (python_family(backend)) then
             text = python_module(backend)//"."//python_function_spelling(name)
             return
@@ -2713,6 +2914,22 @@ contains
         end select
     end function python_function_spelling
 
+    !> Warp builtin of a canonical function, checked against Warp 1.20. Warp
+    !> has no inverse hyperbolic or gamma function: those are refused.
+    pure function warp_function_spelling(name) result(text)
+        character(*), intent(in) :: name
+        character(:), allocatable :: text
+
+        select case (name)
+        case ("sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", &
+                "cosh", "tanh", "exp", "log", "log10", "sqrt", "abs", "erf", "erfc")
+            text = name
+        case ("max", "Max"); text = "max"
+        case ("min", "Min"); text = "min"
+        case default; text = ""
+        end select
+    end function warp_function_spelling
+
     logical function supported_function(name, backend)
         character(*), intent(in) :: name
         integer, intent(in) :: backend
@@ -2720,6 +2937,11 @@ contains
         supported_function = .false.
         if (backend == BACKEND_FORTRAN) then
             supported_function = fortran_function_supported(name)
+            return
+        end if
+        if (backend == BACKEND_WARP) then
+            supported_function = len(warp_function_spelling(name)) > 0 .or. &
+                select_function(name)
             return
         end if
         if (python_family(backend)) then
@@ -2800,8 +3022,8 @@ contains
         integer, intent(in) :: backend
 
         supported_constant = name == "pi" .or. name == "e"
-        if (python_family(backend)) supported_constant = supported_constant .or. &
-            name == "i"
+        if (python_family(backend) .and. backend /= BACKEND_WARP) &
+            supported_constant = supported_constant .or. name == "i"
     end function supported_constant
 
     logical function is_argument(name, args)
@@ -3025,6 +3247,8 @@ contains
             name = "Python"
         else if (backend == BACKEND_JAX) then
             name = "JAX"
+        else if (backend == BACKEND_WARP) then
+            name = "Warp"
         else
             name = "Fortran"
         end if

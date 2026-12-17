@@ -144,9 +144,10 @@ class Kernel:
         return "\n".join(lines) + "\n"
 
     def emit(self, backend="fortran"):
-        if backend not in {"fortran", "cuda"}:
-            raise ValueError("backend must be 'fortran' or 'cuda'")
-        target = "cuda" if backend == "cuda" else "fortran_cpu"
+        targets = {"fortran": "fortran_cpu", "cuda": "cuda", "warp": "default"}
+        if backend not in targets:
+            raise ValueError("backend must be 'fortran', 'cuda' or 'warp'")
+        target = targets[backend]
         command = shlex.split(os.environ.get("FORTGEN_CODEGEN", "fortgen-codegen"))
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "kernel.fgir"
@@ -164,6 +165,9 @@ class Kernel:
 
     def emit_cuda(self):
         return self.emit("cuda")
+
+    def emit_warp(self):
+        return self.emit("warp")
 
 
 def kernel(outputs, *, args=None, name="kernel", precision="real64"):

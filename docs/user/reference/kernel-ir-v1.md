@@ -83,6 +83,7 @@ these records refuses the file.
 | Fortran (`fortran-batch`) | `name_batch(batch_n, groups..., uniforms...)` passes the group columns to an internal procedure with one rank-one dummy per argument and output, whose loop evaluates the kernel body in place |
 | CUDA (`cuda-batch`) | one thread per point. Column `c` of a group at `group[(c - 1)*batch_n + i]` |
 | JAX (`jax-batch`) | `name_batch(input groups..., uniforms...)` maps the leaf over the rows with `jax.vmap` and returns the output groups |
+| Warp (`warp-batch`) | `@wp.kernel` `name_batch(groups..., uniforms...)`, one thread per point. Row `wp.tid()` of each group array |
 
 The Fortran loop contains no call, so its speed does not depend on the
 compiler inlining a large leaf. Distinct dummies may not alias, so the

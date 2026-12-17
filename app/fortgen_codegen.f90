@@ -5,7 +5,7 @@ program fortgen_codegen
     use fortgen_kernel_emit, only: kernel_emit_spec_t, emit_fortran_kernel_ir, &
         emit_cuda_device_ir, emit_cuda_batch_ir, emit_python_kernel_ir, &
         emit_metal_device_ir, emit_jax_kernel_ir, emit_fortran_batch_ir, emit_jax_batch_ir, &
-        TARGET_CUDA, TARGET_METAL, TARGET_DEFAULT
+        emit_warp_kernel_ir, emit_warp_batch_ir, TARGET_CUDA, TARGET_METAL, TARGET_DEFAULT
     use fortgen_string, only: str_t, chars
     implicit none
 
@@ -20,8 +20,8 @@ program fortgen_codegen
 
     narg = command_argument_count()
     if (narg < 2 .or. narg > 3) then
-        write(error_unit, "(a)") "usage: fortgen-codegen fortran|fortran-batch|cuda|cuda-batch|metal|python|jax|jax-batch "// &
-            "INPUT [OUTPUT]"
+        write(error_unit, "(a)") "usage: fortgen-codegen fortran|fortran-batch|cuda|cuda-batch|metal|python|jax|jax-batch|"// &
+            "warp|warp-batch INPUT [OUTPUT]"
         error stop 2
     end if
     call get_command_argument(1, backend)
@@ -58,9 +58,15 @@ program fortgen_codegen
     case ("jax-batch")
         spec%target = TARGET_DEFAULT
         source = emit_jax_batch_ir(ir, spec, ok, message)
+    case ("warp")
+        spec%target = TARGET_DEFAULT
+        source = emit_warp_kernel_ir(ir, spec, ok, message)
+    case ("warp-batch")
+        spec%target = TARGET_DEFAULT
+        source = emit_warp_batch_ir(ir, spec, ok, message)
     case default
         write(error_unit, "(a)") "fortgen-codegen: backend must be fortran, fortran-batch, cuda, cuda-batch, "// &
-            "metal, python, jax or jax-batch"
+            "metal, python, jax, jax-batch, warp or warp-batch"
         error stop 2
     end select
     if (.not. ok) then
