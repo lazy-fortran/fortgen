@@ -52,6 +52,8 @@ fortgen-codegen warp gauss.fgir gauss_warp.py
 The `@wp.func` returns the outputs as a tuple in `out` order. Unpack it in the
 calling kernel: `wp.Tape` propagates gradients through `g, dg = gauss(x, s)`,
 while Warp 1.20 returns a zero gradient, without an error, through an
-element of a tuple variable such as `v = gauss(x, s)` followed by `v[1]`. Literals are typed as `wp.float64`, or `wp.float32` with
+element of a tuple variable such as `v = gauss(x, s)` followed by `v[1]`
+([NVIDIA/warp#2099](https://github.com/NVIDIA/warp/issues/2099)). Literals are
+typed as `wp.float64`, or `wp.float32` with
 `precision real32`. Warp has no inverse hyperbolic or gamma function and no
 complex scalar, so kernels that use them are refused.
