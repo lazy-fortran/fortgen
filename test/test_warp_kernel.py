@@ -1,4 +1,4 @@
-"""Launch emitted Warp kernels on the CPU against direct formulas.
+"""Launch emitted Warp kernels on the default device against direct formulas.
 
 usage: test_warp_kernel.py FORTGEN_CODEGEN TEST_DIR
 """
@@ -53,7 +53,7 @@ def points(leaf, args, dtype, n_out):
         for j in range(wp.static(n_out)):
             out[i, j] = values[j]
 
-    wp.launch(run, dim=n, inputs=[inputs], outputs=[result], device="cpu")
+    wp.launch(run, dim=n, inputs=[inputs], outputs=[result])
     return result.numpy()
 
 
@@ -114,7 +114,7 @@ def batch(codegen, test_dir, directory):
     pts = wp.array(np.stack([y, x], axis=1), dtype=wp.float64)
     fg = wp.zeros((n, 2), dtype=wp.float64)
     hv = wp.zeros(n, dtype=wp.float64)
-    wp.launch(module.batch_kernel_batch, dim=n, inputs=[pts, fg, hv, a], device="cpu")
+    wp.launch(module.batch_kernel_batch, dim=n, inputs=[pts, fg, hv, a])
     fg, hv = fg.numpy(), hv.numpy()
     for i in range(n):
         xi, yi = x[i], y[i]
@@ -134,8 +134,7 @@ def tape(codegen, test_dir, directory):
     fg = wp.zeros((4, 2), dtype=wp.float64, requires_grad=True)
     hv = wp.zeros(4, dtype=wp.float64, requires_grad=True)
     with wp.Tape() as t:
-        wp.launch(module.batch_kernel_batch, dim=4, inputs=[pts, fg, hv, a],
-                  device="cpu")
+        wp.launch(module.batch_kernel_batch, dim=4, inputs=[pts, fg, hv, a])
     # Seed f + h: d/dx and d/dy of sin(x y)/(1 + x^2) + a x exp(y).
     t.backward(grads={fg: wp.array(np.tile([0.0, 1.0], (4, 1)), dtype=wp.float64),
                       hv: wp.array(np.ones(4), dtype=wp.float64)})
@@ -165,7 +164,7 @@ def tape_power(codegen, test_dir, directory):
         h[i] = hz
 
     with wp.Tape() as t:
-        wp.launch(run, dim=2, inputs=[z], outputs=[h], device="cpu")
+        wp.launch(run, dim=2, inputs=[z], outputs=[h])
     t.backward(grads={h: wp.array([1.0, 1.0], dtype=wp.float64)})
     for zi, got in zip([0.5, 2.75], z.grad.numpy()):
         want = (-5*(2 - zi)**4 - (2 - zi)**5)*math.exp(-zi) + \
@@ -200,7 +199,8 @@ def main():
         tape(codegen, test_dir, directory)
         tape_power(codegen, test_dir, directory)
         real32(codegen, test_dir, directory)
-    print("test_warp_kernel: all checks passed with warp", wp.__version__)
+    print("test_warp_kernel: all checks passed with warp", wp.__version__,
+          "on", wp.get_device())
 
 
 if __name__ == "__main__":

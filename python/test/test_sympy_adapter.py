@@ -86,7 +86,7 @@ def run(xs: wp.array(dtype=wp.float64), ys: wp.array(dtype=wp.float64),
     ys = wp.array(yv, dtype=wp.float64, requires_grad=True)
     out = wp.zeros(3, dtype=wp.float64, requires_grad=True)
     with wp.Tape() as tape:
-        wp.launch(module.run, dim=3, inputs=[xs, ys], outputs=[out], device="cpu")
+        wp.launch(module.run, dim=3, inputs=[xs, ys], outputs=[out])
     tape.backward(grads={out: wp.array(np.ones(3), dtype=wp.float64)})
 
     f = sp.lambdify((x, y), expression, "math")
