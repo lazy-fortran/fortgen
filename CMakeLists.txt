@@ -346,6 +346,23 @@ if(FORTGEN_BUILD_TESTING)
     target_link_libraries(test_jax_emitter PRIVATE fortgen)
     add_test(NAME jax_emitter COMMAND test_jax_emitter
         ${CMAKE_CURRENT_SOURCE_DIR}/test/python_kernel.fgir)
+    add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/warp_grad.f90
+            ${CMAKE_CURRENT_BINARY_DIR}/warp_grad_rule.f90
+        COMMAND $<TARGET_FILE:fortgen-codegen> fortran
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/warp_grad.fgir
+            ${CMAKE_CURRENT_BINARY_DIR}/warp_grad.f90
+        COMMAND $<TARGET_FILE:fortgen-codegen> fortad-rule
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/warp_grad.fgir
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/warp_grad_jvp.fgir
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/warp_grad_vjp.fgir
+            ${CMAKE_CURRENT_BINARY_DIR}/warp_grad_rule.f90
+        DEPENDS fortgen-codegen test/warp_grad.fgir test/warp_grad_jvp.fgir
+            test/warp_grad_vjp.fgir VERBATIM)
+    add_executable(test_fortad_rule test/test_fortad_rule.f90
+        ${CMAKE_CURRENT_BINARY_DIR}/warp_grad.f90
+        ${CMAKE_CURRENT_BINARY_DIR}/warp_grad_rule.f90)
+    add_test(NAME fortad_rule COMMAND test_fortad_rule)
     add_executable(test_warp_emitter test/test_warp_emitter.f90)
     target_link_libraries(test_warp_emitter PRIVATE fortgen)
     add_test(NAME warp_emitter COMMAND test_warp_emitter

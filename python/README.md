@@ -20,5 +20,7 @@ it for JAX and PyTorch. With `gradient=True`, each of `emit_jax`, `emit_torch`
 and `emit_warp` builds the framework's custom gradient (`jax.custom_vjp`,
 `torch.autograd.Function`, `@wp.func_grad`) from `k.vjp()`, the reverse
 derivative from `sympy.diff`, so the framework uses the exact derivative.
+`k.emit_fortad_rule()` writes Fortran tangent and adjoint routines with the
+call rule that makes fortad use them.
 
 Set `FORTGEN_CODEGEN` to override the executable command.

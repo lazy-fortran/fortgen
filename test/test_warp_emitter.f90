@@ -7,14 +7,14 @@ program test_warp_emitter
     use fortgen_kernel_ir, only: kernel_ir_t
     use fortgen_kernel_emit, only: kernel_emit_spec_t, emit_warp_kernel_ir, &
         emit_warp_batch_ir, emit_warp_grad_ir, emit_jax_kernel_ir, emit_jax_grad_ir, &
-        emit_torch_kernel_ir, emit_torch_grad_ir, TARGET_DEFAULT, TARGET_CUDA, &
+        emit_torch_kernel_ir, emit_torch_grad_ir, emit_fortad_rule_ir, TARGET_DEFAULT, TARGET_CUDA, &
         PRECISION_REAL32, PRECISION_MIXED
     use fortgen_string, only: str, str_t, chars
     implicit none
 
-    type(kernel_ir_t) :: ir, renamed, imaginary, batch, primal, vjp
+    type(kernel_ir_t) :: ir, renamed, imaginary, batch, primal, vjp, jvp
     type(kernel_emit_spec_t) :: spec, changed, imaginary_spec, batch_spec, primal_spec, &
-        vjp_spec
+        vjp_spec, jvp_spec
     type(str_t) :: source
     character(:), allocatable :: message, test_dir, text
     character(len=4096) :: argument
@@ -210,6 +210,28 @@ program test_warp_emitter
     source = emit_torch_grad_ir(primal, primal_spec, vjp, changed, ok, message)
     call require(.not. ok .and. index(message, "PyTorch gradient argument differs") > 0, &
         "reordered PyTorch gradient arguments accepted")
+
+    call read_kernel_ir_file(test_dir//"/warp_grad_jvp.fgir", jvp, jvp_spec, ok, message)
+    call require(ok, message)
+    source = emit_fortad_rule_ir(primal, primal_spec, jvp, jvp_spec, vjp, vjp_spec, ok, &
+        message)
+    call require(ok, message)
+    text = chars(source)
+    call require(index(text, "!   fortad --call-rule 'warp_grad:4:call warp_grad_jvp($1, $2, "// &
+        "$1d, $2d, $3d, $4d)|call warp_grad_adjoint($1, $2, $3b, $4b, $1b, $2b)'") > 0, &
+        "fortad rule line")
+    call require(index(text, "    adj_x = adj_x + fortgen_increment(1)") > 0, &
+        "adjoint does not accumulate")
+    changed = jvp_spec
+    changed%args = jvp_spec%args(1:3)
+    source = emit_fortad_rule_ir(primal, primal_spec, jvp, changed, vjp, vjp_spec, ok, &
+        message)
+    call require(.not. ok .and. index(message, "one tangent per argument") > 0, &
+        "fortad rule accepted a short tangent kernel")
+    changed = primal_spec
+    changed%precision = PRECISION_REAL32
+    source = emit_fortad_rule_ir(primal, changed, jvp, jvp_spec, vjp, vjp_spec, ok, message)
+    call require(.not. ok .and. index(message, "real64") > 0, "fortad rule accepted real32")
     write(*, "(a)") "test_warp_emitter: all checks passed"
 
 contains
