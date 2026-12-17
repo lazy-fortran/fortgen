@@ -50,6 +50,7 @@ writes to `OUTPUT`, or to standard output without it.
 | `python` | NumPy function |
 | `jax` | `jax.numpy` function in binary64 |
 | `warp` | NVIDIA Warp `@wp.func` (real64 or real32) |
+| `warp-grad` | the `@wp.func` and its `@wp.func_grad` from a second IR file with the reverse derivative, see [Warp](|url|/page/user/backends.html) |
 | `fortran-batch`, `cuda-batch`, `jax-batch`, `warp-batch` | loop, CUDA kernel, `jax.vmap` or `@wp.kernel` over many points, see [Batches](|url|/page/user/batch.html) |
 
 `fortgen-tile` writes register-tile GEMM kernels in assembly, see

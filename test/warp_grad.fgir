@@ -1,0 +1,27 @@
+fortgen.kernel_ir.v1
+kernel warp_grad
+precision real64
+target default
+arg x
+arg y
+out g 11
+out h 18
+node 1 literal 1.00000000000000000e+00
+node 2 symbol x
+node 3 literal 2.00000000000000000e+00
+node 4 pow 2 2 3
+node 5 add 2 1 4
+node 6 literal -1.00000000000000000e+00
+node 7 pow 2 5 6
+node 8 symbol y
+node 9 mul 2 2 8
+node 10 function sin 1 9
+node 11 mul 2 7 10
+node 12 literal 3.00000000000000000e+00
+node 13 pow 2 2 12
+node 14 mul 2 6 8
+node 15 function exp 1 14
+node 16 mul 2 13 15
+node 17 function atan2 2 8 2
+node 18 add 2 16 17
+end

@@ -58,14 +58,17 @@ end program driver
         assert math.isclose(actual, expected, rel_tol=2e-14, abs_tol=2e-14)
 
 
-def test_sympy_to_warp_values_and_tape_gradient(tmp_path):
+@pytest.mark.parametrize("gradient", [False, True])
+def test_sympy_to_warp_values_and_tape_gradient(tmp_path, gradient):
     wp = pytest.importorskip("warp")
     np = pytest.importorskip("numpy")
     import importlib.util
 
     x, y = sp.symbols("x y", real=True)
     expression = sp.sin(x*y)/(1 + x**2) + sp.exp(-y)*x**3
-    source = kernel({"f": expression}, args=[x, y], name="warp_fixture").emit_warp()
+    source = kernel({"f": expression}, args=[x, y],
+                    name="warp_fixture").emit_warp(gradient=gradient)
+    assert ("@wp.func_grad(warp_fixture)" in source) == gradient
     # Warp reads kernel source with inspect, so the leaf lives in a file.
     path = tmp_path / "warp_fixture.py"
     path.write_text(source + '''
@@ -76,7 +79,7 @@ def run(xs: wp.array(dtype=wp.float64), ys: wp.array(dtype=wp.float64),
     i = wp.tid()
     out[i] = warp_fixture(xs[i], ys[i])
 ''')
-    spec = importlib.util.spec_from_file_location("warp_fixture", path)
+    spec = importlib.util.spec_from_file_location(f"warp_fixture_{gradient}", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 

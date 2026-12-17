@@ -19,10 +19,13 @@ except ModuleNotFoundError:
 wp.config.quiet = True
 
 
-def load(codegen, backend, fixture, name, directory):
+def load(codegen, backend, fixture, name, directory, edit=None):
     # Warp reads kernel source with inspect, so the module must be a file.
-    source = subprocess.run([codegen, backend, fixture], check=True,
+    fixtures = fixture if isinstance(fixture, list) else [fixture]
+    source = subprocess.run([codegen, backend, *fixtures], check=True,
                             capture_output=True, text=True).stdout
+    if edit is not None:
+        source = edit(source)
     path = os.path.join(directory, name + "_" + backend.replace("-", "_") + ".py")
     with open(path, "w") as handle:
         handle.write(source)
@@ -172,6 +175,48 @@ def tape_power(codegen, test_dir, directory):
         assert close(got, want), (zi, got, want)
 
 
+def custom_gradient(codegen, test_dir, directory):
+    """wp.Tape through @wp.func_grad from the symbolic reverse derivative."""
+    fixtures = [os.path.join(test_dir, "warp_grad.fgir"),
+                os.path.join(test_dir, "warp_grad_vjp.fgir")]
+    x = np.array([-1.25, -0.5, 0.75, 1.5])
+    y = np.array([0.5, -1.5, 0.25, 2.0])
+
+    def tape_gradient(name, edit=None):
+        leaf = load(codegen, "warp-grad", fixtures, name, directory, edit).warp_grad
+
+        @wp.kernel(module="unique")
+        def run(x: wp.array(dtype=wp.float64), y: wp.array(dtype=wp.float64),
+                out: wp.array(dtype=wp.float64)):
+            i = wp.tid()
+            g, h = leaf(x[i], y[i])
+            out[i] = g + wp.float64(2.0)*h
+
+        xs = wp.array(x, dtype=wp.float64, requires_grad=True)
+        ys = wp.array(y, dtype=wp.float64, requires_grad=True)
+        out = wp.zeros(4, dtype=wp.float64, requires_grad=True)
+        with wp.Tape() as t:
+            wp.launch(run, dim=4, inputs=[xs, ys], outputs=[out])
+        t.backward(grads={out: wp.array(np.ones(4), dtype=wp.float64)})
+        return xs.grad.numpy(), ys.grad.numpy()
+
+    gx, gy = tape_gradient("warp_grad")
+    for i in range(4):
+        xi, yi = x[i], y[i]
+        q, r = 1.0 + xi*xi, xi*xi + yi*yi
+        dx = yi*math.cos(xi*yi)/q - 2*xi*math.sin(xi*yi)/q**2 + \
+            2*(3*xi*xi*math.exp(-yi) - yi/r)
+        dy = xi*math.cos(xi*yi)/q + 2*(-xi**3*math.exp(-yi) + xi/r)
+        assert close(gx[i], dx), (i, gx[i], dx)
+        assert close(gy[i], dy), (i, gy[i], dy)
+    # Shifting the emitted adjoint of x must shift the tape gradient, else
+    # Warp differentiated the leaf itself and ignored the func_grad.
+    gx_shifted, gy_same = tape_gradient("warp_grad_shifted", lambda text: text.replace(
+        "wp.adjoint[x] += ", "wp.adjoint[x] += wp.float64(1000.0) + "))
+    assert np.array_equal(gx_shifted, gx + 1000.0), (gx_shifted, gx)
+    assert np.array_equal(gy_same, gy), (gy_same, gy)
+
+
 def real32(codegen, test_dir, directory):
     with open(os.path.join(test_dir, "behavior_kernel.fgir")) as handle:
         text = handle.read().replace("precision real64", "precision real32")
@@ -198,6 +243,7 @@ def main():
         batch(codegen, test_dir, directory)
         tape(codegen, test_dir, directory)
         tape_power(codegen, test_dir, directory)
+        custom_gradient(codegen, test_dir, directory)
         real32(codegen, test_dir, directory)
     print("test_warp_kernel: all checks passed with warp", wp.__version__,
           "on", wp.get_device())

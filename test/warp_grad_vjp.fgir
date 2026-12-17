@@ -1,0 +1,48 @@
+fortgen.kernel_ir.v1
+kernel warp_grad_vjp
+precision real64
+target default
+arg x
+arg y
+arg adj_g
+arg adj_h
+out adj_x 30
+out adj_y 37
+node 1 symbol adj_g
+node 2 symbol y
+node 3 literal 1.00000000000000000e+00
+node 4 symbol x
+node 5 literal 2.00000000000000000e+00
+node 6 pow 2 4 5
+node 7 add 2 3 6
+node 8 literal -1.00000000000000000e+00
+node 9 pow 2 7 8
+node 10 mul 2 4 2
+node 11 function cos 1 10
+node 12 mul 3 2 9 11
+node 13 literal -2.00000000000000000e+00
+node 14 pow 2 7 13
+node 15 function sin 1 10
+node 16 mul 4 13 4 14 15
+node 17 add 2 12 16
+node 18 mul 2 1 17
+node 19 symbol adj_h
+node 20 pow 2 2 5
+node 21 add 2 6 20
+node 22 pow 2 21 8
+node 23 mul 3 8 2 22
+node 24 literal 3.00000000000000000e+00
+node 25 mul 2 8 2
+node 26 function exp 1 25
+node 27 mul 3 24 6 26
+node 28 add 2 23 27
+node 29 mul 2 19 28
+node 30 add 2 18 29
+node 31 mul 2 4 22
+node 32 pow 2 4 24
+node 33 mul 3 8 32 26
+node 34 add 2 31 33
+node 35 mul 2 19 34
+node 36 mul 4 1 4 9 11
+node 37 add 2 35 36
+end
