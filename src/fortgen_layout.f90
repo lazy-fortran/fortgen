@@ -194,10 +194,12 @@ contains
         character(*), intent(in) :: text, from(:), to(:)
         character(*), intent(in), optional :: keep
         character(:), allocatable :: out
+        ! Flang 23 keeps every `out = out//...` temporary on the stack until
+        ! return, and a tensor schedule overflows the 8 MB main stack.
+        type(buffer_t) :: b
         integer :: i, start, k
         character :: c, quote
 
-        out = ''
         i = 1
         do while (i <= len(text))
             c = text(i:i)
@@ -209,7 +211,7 @@ contains
                     if (text(i:i) == quote) exit
                     i = i + 1
                 end do
-                out = out//text(start:min(i, len(text)))
+                call b%put(text(start:min(i, len(text))))
                 i = i + 1
             else if (is_word(c) .and. .not. is_digit(c)) then
                 start = i
@@ -220,7 +222,7 @@ contains
                 if (start > 1) then
                     if (text(start - 1:start - 1) == '.' .or. &
                         text(start - 1:start - 1) == '%') then
-                        out = out//text(start:i - 1)
+                        call b%put(text(start:i - 1))
                         cycle
                     end if
                 end if
@@ -231,9 +233,9 @@ contains
                     if (text(start:i - 1) == keep) k = size(from) + 1
                 end if
                 if (k <= size(from)) then
-                    out = out//trim(to(k))
+                    call b%put(trim(to(k)))
                 else
-                    out = out//text(start:i - 1)
+                    call b%put(text(start:i - 1))
                 end if
             else if (is_digit(c)) then
                 start = i
@@ -241,12 +243,13 @@ contains
                     if (.not. (is_word(text(i:i)) .or. text(i:i) == '.')) exit
                     i = i + 1
                 end do
-                out = out//text(start:i - 1)
+                call b%put(text(start:i - 1))
             else
-                out = out//c
+                call b%put(c)
                 i = i + 1
             end if
         end do
+        out = b%str()
     end function rename_identifiers
 
     !> Fortran blocks indented by four spaces per level, module body excepted.
@@ -254,9 +257,9 @@ contains
     function indent_fortran_blocks(text) result(out)
         character(*), intent(in) :: text
         character(:), allocatable :: out, line
+        type(buffer_t) :: b
         integer :: first, last, depth, level
 
-        out = ''
         depth = 0
         first = 1
         do while (first <= len(text))
@@ -272,20 +275,21 @@ contains
             else if (starts(line, 'else')) then
                 level = depth - 1
             end if
-            out = out//repeat(' ', 4*max(level, 0))//line//new_line('a')
+            call b%line(repeat(' ', 4*max(level, 0))//line)
             if (starts(line, 'do ') .or. (index(line, 'subroutine ') > 0 .and. &
                 .not. starts(line, 'end') .and. .not. starts(line, '!')) .or. &
                 (starts(line, 'if (') .and. ends(line, 'then'))) depth = depth + 1
         end do
+        out = b%str()
     end function indent_fortran_blocks
 
     !> C blocks indented by four spaces per open brace.
     function indent_c_blocks(text) result(out)
         character(*), intent(in) :: text
         character(:), allocatable :: out, line
+        type(buffer_t) :: b
         integer :: first, last, depth, level, k
 
-        out = ''
         depth = 0
         first = 1
         do while (first <= len(text))
@@ -295,12 +299,13 @@ contains
             first = first + last
             level = depth
             if (starts(line, '}')) level = depth - 1
-            out = out//repeat(' ', 4*max(level, 0))//line//new_line('a')
+            call b%line(repeat(' ', 4*max(level, 0))//line)
             do k = 1, len(line)
                 if (line(k:k) == '{') depth = depth + 1
                 if (line(k:k) == '}') depth = depth - 1
             end do
         end do
+        out = b%str()
     end function indent_c_blocks
 
     pure logical function starts(line, word)

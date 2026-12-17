@@ -673,4 +673,22 @@ if(FORTGEN_BUILD_TESTING)
     include(test/tensor/tests.cmake)
     include(test/horner/tests.cmake)
     include(test/lagrange/tests.cmake)
+    # These tests compare with quad-precision references. Flang on Apple
+    # Silicon has no real128, so they are disabled there, not weakened.
+    include(CheckFortranSourceCompiles)
+    check_fortran_source_compiles("
+program probe
+    use, intrinsic :: iso_fortran_env, only: real128
+    real(real128) :: x
+    x = 1
+end program probe" FORTGEN_HAVE_REAL128 SRC_EXT F90)
+    if(NOT FORTGEN_HAVE_REAL128)
+        message(STATUS "No real128: quad-reference tests are disabled")
+        foreach(name compiled_kernel reciprocal_kernel linewrap_kernel
+                temporary_names batch_compiled select_compiled horner
+                horner_storage lagrange)
+            set_target_properties(test_${name} PROPERTIES EXCLUDE_FROM_ALL TRUE)
+            set_tests_properties(${name} PROPERTIES DISABLED TRUE)
+        endforeach()
+    endif()
 endif()
