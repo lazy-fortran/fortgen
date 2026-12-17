@@ -167,17 +167,18 @@ class Kernel:
                       name=name or self.name + "_vjp", precision=self.precision)
 
     def emit(self, backend="fortran"):
-        targets = {"fortran": "fortran_cpu", "cuda": "cuda", "warp": "default",
-                   "warp-grad": "default"}
+        targets = {"fortran": "fortran_cpu", "cuda": "cuda"}
+        for framework in ("jax", "torch", "warp"):
+            targets[framework] = targets[framework + "-grad"] = "default"
         if backend not in targets:
-            raise ValueError("backend must be 'fortran', 'cuda', 'warp' or 'warp-grad'")
+            raise ValueError("backend must be one of " + ", ".join(sorted(targets)))
         target = targets[backend]
         command = shlex.split(os.environ.get("FORTGEN_CODEGEN", "fortgen-codegen"))
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "kernel.fgir"
             path.write_text(self.to_ir(target=target), encoding="utf-8")
             inputs = [str(path)]
-            if backend == "warp-grad":
+            if backend.endswith("-grad"):
                 vjp_path = Path(td) / "vjp.fgir"
                 vjp_path.write_text(self.vjp().to_ir(target=target), encoding="utf-8")
                 inputs.append(str(vjp_path))
@@ -199,6 +200,17 @@ class Kernel:
         """Warp `@wp.func`. With `gradient`, also the `@wp.func_grad` built
         from the symbolic reverse derivative, which `wp.Tape` then uses."""
         return self.emit("warp-grad" if gradient else "warp")
+
+    def emit_jax(self, *, gradient=False):
+        """`jax.numpy` function. With `gradient`, a `jax.custom_vjp` function
+        whose reverse rule is the symbolic reverse derivative."""
+        return self.emit("jax-grad" if gradient else "jax")
+
+    def emit_torch(self, *, gradient=False):
+        """Function of torch tensors. With `gradient`, it applies a
+        `torch.autograd.Function` whose backward is the symbolic reverse
+        derivative."""
+        return self.emit("torch-grad" if gradient else "torch")
 
 
 def kernel(outputs, *, args=None, name="kernel", precision="real64"):

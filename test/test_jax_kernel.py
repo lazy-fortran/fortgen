@@ -94,12 +94,66 @@ def batch_kernel(codegen, fixture):
         assert close(hv[i], a*xi*math.exp(yi)), i
 
 
+def gradient(codegen, test_dir):
+    """jax.grad under jit and vmap through the emitted custom_vjp."""
+    fixtures = [os.path.join(test_dir, "warp_grad.fgir"),
+                os.path.join(test_dir, "warp_grad_vjp.fgir")]
+
+    def build(edit=None):
+        source = subprocess.run([codegen, "jax-grad", *fixtures], check=True,
+                                capture_output=True, text=True).stdout
+        if edit is not None:
+            source = edit(source)
+        namespace = {}
+        exec(compile(source, "warp_grad.py", "exec"), namespace)
+        return namespace["warp_grad"]
+
+    kernel = build()
+
+    def loss(x, y):
+        g, h = kernel(x, y)
+        return g + 2.0*h
+
+    xv = [-1.25, -0.5, 0.75, 1.5]
+    yv = [0.5, -1.5, 0.25, 2.0]
+    gx, gy = jax.jit(jax.vmap(jax.grad(loss, argnums=(0, 1))))(
+        jnp.array(xv), jnp.array(yv))
+    for i in range(4):
+        xi, yi = xv[i], yv[i]
+        q, r = 1.0 + xi*xi, xi*xi + yi*yi
+        dx = yi*math.cos(xi*yi)/q - 2*xi*math.sin(xi*yi)/q**2 + \
+            2*(3*xi*xi*math.exp(-yi) - yi/r)
+        dy = xi*math.cos(xi*yi)/q + 2*(-xi**3*math.exp(-yi) + xi/r)
+        assert close(gx[i], dx), (i, gx[i], dx)
+        assert close(gy[i], dy), (i, gy[i], dy)
+
+    # A scalar y broadcast against a vector x gets the summed cotangent.
+    gys = jax.grad(lambda y: jnp.sum(loss(jnp.array(xv), y)))(0.5)
+    want = sum(xi*math.cos(xi*0.5)/(1 + xi*xi) +
+               2*(-xi**3*math.exp(-0.5) + xi/(xi*xi + 0.25)) for xi in xv)
+    assert jnp.shape(gys) == () and close(gys, want), (gys, want)
+
+    # Shifting the emitted adjoint of x must shift the gradient, else JAX
+    # differentiated the primal itself and ignored the custom_vjp.
+    shifted = build(lambda text: text.replace("return (_sum_to(adjoint[0], x)",
+                                              "return (_sum_to(adjoint[0] + 1000.0, x)"))
+    def shifted_loss(x, y):
+        g, h = shifted(x, y)
+        return g + 2.0*h
+
+    sx, sy = jax.jit(jax.vmap(jax.grad(shifted_loss, argnums=(0, 1))))(jnp.array(xv),
+                                                                       jnp.array(yv))
+    assert bool(jnp.all(sx == gx + 1000.0)), (sx, gx)
+    assert bool(jnp.all(sy == gy)), (sy, gy)
+
+
 def main():
     codegen, test_dir = sys.argv[1:3]
     behavior(codegen, os.path.join(test_dir, "behavior_kernel.fgir"))
     python_kernel(codegen, os.path.join(test_dir, "python_kernel.fgir"))
     select_kernel(codegen, os.path.join(test_dir, "select_kernel.fgir"))
     batch_kernel(codegen, os.path.join(test_dir, "batch_kernel.fgir"))
+    gradient(codegen, test_dir)
     print("test_jax_kernel: all checks passed with jax", jax.__version__)
 
 
