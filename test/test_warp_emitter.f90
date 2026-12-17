@@ -5,13 +5,14 @@ program test_warp_emitter
     use fortgen_ir_text, only: read_kernel_ir_file
     use fortgen_kernel_ir, only: kernel_ir_t
     use fortgen_kernel_emit, only: kernel_emit_spec_t, emit_warp_kernel_ir, &
-        emit_warp_batch_ir, emit_jax_kernel_ir, TARGET_DEFAULT, TARGET_CUDA, &
+        emit_warp_batch_ir, emit_warp_grad_ir, emit_jax_kernel_ir, TARGET_DEFAULT, TARGET_CUDA, &
         PRECISION_REAL32, PRECISION_MIXED
     use fortgen_string, only: str, str_t, chars
     implicit none
 
-    type(kernel_ir_t) :: ir, renamed, imaginary, batch
-    type(kernel_emit_spec_t) :: spec, changed, imaginary_spec, batch_spec
+    type(kernel_ir_t) :: ir, renamed, imaginary, batch, primal, vjp
+    type(kernel_emit_spec_t) :: spec, changed, imaginary_spec, batch_spec, primal_spec, &
+        vjp_spec
     type(str_t) :: source
     character(:), allocatable :: message, test_dir, text
     character(len=4096) :: argument
@@ -116,6 +117,53 @@ program test_warp_emitter
     source = emit_warp_batch_ir(batch, changed, ok, message)
     call require(.not. ok .and. index(message, "reserved in the Warp batch: batch_i") > 0, &
         "output named batch_i accepted")
+
+    call read_kernel_ir_file(test_dir//"/warp_grad.fgir", primal, primal_spec, ok, message)
+    call require(ok, message)
+    call read_kernel_ir_file(test_dir//"/warp_grad_vjp.fgir", vjp, vjp_spec, ok, message)
+    call require(ok, message)
+    source = emit_warp_grad_ir(primal, primal_spec, vjp, vjp_spec, ok, message)
+    call require(ok, message)
+    text = chars(source)
+    call require(index(text, "import warp as wp") > 0 .and. &
+        index(text, "import warp as wp", back=.true.) == index(text, "import warp as wp"), &
+        "gradient module does not import warp exactly once")
+    call require(index(text, "@wp.func"//new_line("a")//"def warp_grad(") > 0 .and. &
+        index(text, "@wp.func"//new_line("a")//"def warp_grad(") < &
+        index(text, "@wp.func_grad(warp_grad)"), "primal leaf does not precede its gradient")
+    call require(index(text, "@wp.func_grad(warp_grad)"//new_line("a")// &
+        "def warp_grad_vjp(x: wp.float64, y: wp.float64, adj_g: wp.float64, "// &
+        "adj_h: wp.float64):") > 0, "missing typed func_grad def line")
+    call require(index(text, "    wp.adjoint[x] += ") > 0 .and. &
+        index(text, "    wp.adjoint[y] += ") > 0, "adjoints are not accumulated")
+    call require(index(text, "return", back=.true.) < index(text, "@wp.func_grad"), &
+        "gradient returns a value")
+    changed = vjp_spec
+    changed%args(1) = str("y")
+    changed%args(2) = str("x")
+    source = emit_warp_grad_ir(primal, primal_spec, vjp, changed, ok, message)
+    call require(.not. ok .and. index(message, "differs from the primal: y") > 0, &
+        "reordered gradient arguments accepted")
+    changed = vjp_spec
+    changed%precision = PRECISION_REAL32
+    source = emit_warp_grad_ir(primal, primal_spec, vjp, changed, ok, message)
+    call require(.not. ok .and. index(message, "precision") > 0, &
+        "gradient precision mismatch accepted")
+    changed = vjp_spec
+    changed%name = primal_spec%name
+    source = emit_warp_grad_ir(primal, primal_spec, vjp, changed, ok, message)
+    call require(.not. ok .and. index(message, "name other than the primal") > 0, &
+        "gradient named like the primal accepted")
+    changed = vjp_spec
+    changed%args = vjp_spec%args(1:3)
+    source = emit_warp_grad_ir(primal, primal_spec, vjp, changed, ok, message)
+    call require(.not. ok .and. index(message, "one adjoint per primal output") > 0, &
+        "missing output adjoint accepted")
+    changed = vjp_spec
+    changed%outputs = vjp_spec%outputs(1:1)
+    source = emit_warp_grad_ir(primal, primal_spec, vjp, changed, ok, message)
+    call require(.not. ok .and. index(message, "one adjoint per primal argument") > 0, &
+        "missing argument adjoint accepted")
     write(*, "(a)") "test_warp_emitter: all checks passed"
 
 contains

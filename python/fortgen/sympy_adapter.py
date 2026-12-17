@@ -143,17 +143,46 @@ class Kernel:
         lines.append("end")
         return "\n".join(lines) + "\n"
 
+    def vjp(self, name=None):
+        """Reverse derivative as a kernel: the arguments, then `adj_<output>`
+        per output, returning sum_j adj_j d(output_j)/d(arg_i) per argument."""
+        import sympy as sp
+
+        taken = set(self._arg_names) | {n for n, _ in self.outputs}
+        adjoints = []
+        for out_name, _ in self.outputs:
+            adj = "adj_" + out_name
+            while adj in taken:
+                adj += "_"
+            taken.add(adj)
+            adjoints.append(sp.Symbol(adj, real=True))
+        grads = {}
+        for arg in self.args:
+            out = "adj_" + str(arg)
+            while out in grads or out in self._arg_names:
+                out += "_"
+            grads[out] = sp.Add(*(a*sp.diff(e, arg)
+                                  for a, (_, e) in zip(adjoints, self.outputs)))
+        return Kernel(grads, args=[*self.args, *adjoints],
+                      name=name or self.name + "_vjp", precision=self.precision)
+
     def emit(self, backend="fortran"):
-        targets = {"fortran": "fortran_cpu", "cuda": "cuda", "warp": "default"}
+        targets = {"fortran": "fortran_cpu", "cuda": "cuda", "warp": "default",
+                   "warp-grad": "default"}
         if backend not in targets:
-            raise ValueError("backend must be 'fortran', 'cuda' or 'warp'")
+            raise ValueError("backend must be 'fortran', 'cuda', 'warp' or 'warp-grad'")
         target = targets[backend]
         command = shlex.split(os.environ.get("FORTGEN_CODEGEN", "fortgen-codegen"))
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "kernel.fgir"
             path.write_text(self.to_ir(target=target), encoding="utf-8")
+            inputs = [str(path)]
+            if backend == "warp-grad":
+                vjp_path = Path(td) / "vjp.fgir"
+                vjp_path.write_text(self.vjp().to_ir(target=target), encoding="utf-8")
+                inputs.append(str(vjp_path))
             proc = subprocess.run(
-                [*command, backend, str(path)],
+                [*command, backend, *inputs],
                 check=False, text=True, capture_output=True
             )
         if proc.returncode:
@@ -166,8 +195,10 @@ class Kernel:
     def emit_cuda(self):
         return self.emit("cuda")
 
-    def emit_warp(self):
-        return self.emit("warp")
+    def emit_warp(self, *, gradient=False):
+        """Warp `@wp.func`. With `gradient`, also the `@wp.func_grad` built
+        from the symbolic reverse derivative, which `wp.Tape` then uses."""
+        return self.emit("warp-grad" if gradient else "warp")
 
 
 def kernel(outputs, *, args=None, name="kernel", precision="real64"):

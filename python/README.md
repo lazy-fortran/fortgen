@@ -15,6 +15,8 @@ print(k.emit_fortran())
 ```
 
 `k.emit_cuda()` and `k.emit_warp()` emit the same kernel as a CUDA device
-function and as a Warp `@wp.func`.
+function and as a Warp `@wp.func`. `k.emit_warp(gradient=True)` adds a
+`@wp.func_grad` built from `k.vjp()`, the reverse derivative from `sympy.diff`,
+which `wp.Tape` uses instead of differentiating the `@wp.func`.
 
 Set `FORTGEN_CODEGEN` to override the executable command.
