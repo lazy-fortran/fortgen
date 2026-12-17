@@ -51,6 +51,7 @@ writes to `OUTPUT`, or to standard output without it.
 | `jax` | `jax.numpy` function in binary64 |
 | `warp` | NVIDIA Warp `@wp.func` (real64 or real32) |
 | `torch` | function of PyTorch tensors |
+| `fortad-rule` | Fortran tangent and adjoint routines with the call rule for fortad, see [fortad rules](|url|/page/user/backends.html) |
 | `jax-grad`, `torch-grad`, `warp-grad` | the function with a custom gradient from a second IR file with the reverse derivative, see [custom gradients](|url|/page/user/backends.html) |
 | `fortran-batch`, `cuda-batch`, `jax-batch`, `warp-batch` | loop, CUDA kernel, `jax.vmap` or `@wp.kernel` over many points, see [Batches](|url|/page/user/batch.html) |
 

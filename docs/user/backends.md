@@ -101,3 +101,23 @@ summed back to that argument's shape. The PyTorch arguments are tensors. The
 frontend computes the reverse kernel symbolically, for example
 `kernel(...).vjp()` in the Python package with `sympy.diff`, so the framework
 gets the exact, simplified derivative.
+
+# fortad rules
+
+```sh
+fortgen-codegen fortad-rule gauss.fgir gauss_jvp.fgir gauss_vjp.fgir gauss_rule.f90
+```
+
+A Fortran program that calls the kernel `gauss` and is differentiated by
+[fortad](https://github.com/lazy-fortran/fortad) should use the kernel's exact
+derivative instead of fortad differentiating the generated expression again.
+`gauss_jvp.fgir` is the forward derivative as a kernel: the arguments of
+`gauss`, then one tangent per argument, returning one tangent per output.
+`gauss_vjp.fgir` is the reverse derivative as above.
+
+`gauss_rule.f90` holds `gauss_jvp`, `gauss_vjp` and `gauss_adjoint`, which
+adds the reverse derivative to the input adjoints as fortad's rules require.
+Its header gives the rule for `fortad --call-rule` and for
+`fad_add_call_rule`. `kernel(...).emit_fortad_rule()` in the Python package
+builds both derivative kernels with `sympy.diff`.
+

@@ -40,6 +40,7 @@ module fortgen_kernel_emit
     public :: emit_cuda_batch_ir, emit_metal_device_ir
     public :: emit_warp_kernel_ir, emit_warp_batch_ir, emit_warp_grad_ir
     public :: emit_torch_kernel_ir, emit_jax_grad_ir, emit_torch_grad_ir
+    public :: emit_fortad_rule_ir
     public :: TARGET_DEFAULT, TARGET_FORTRAN_CPU
     public :: TARGET_FORTRAN_OPENMP_TARGET, TARGET_FORTRAN_OPENACC
     public :: TARGET_FORTRAN_OPENMP_TARGET_AND_OPENACC, TARGET_CUDA
@@ -1177,6 +1178,153 @@ contains
         source = b%to_str()
         ok = .true.
     end function emit_python_grad
+
+    !> Fortran derivative routines of `primal` for a fortad call rule, so
+    !> fortad calls this exact derivative instead of differentiating the
+    !> generated kernel again. `jvp` takes the primal arguments, then one
+    !> tangent per argument, and returns one tangent per output; `vjp` follows
+    !> emit_warp_grad_ir. The source holds the `jvp` and `vjp` subroutines and
+    !> `<primal>_adjoint`, which adds the `vjp` result to the input adjoints,
+    !> as fortad's rules require. Its header gives the rule for
+    !> `fortad --call-rule` and for `fad_add_call_rule`. Precision real64.
+    function emit_fortad_rule_ir(primal_ir, primal_spec, jvp_ir, jvp_spec, vjp_ir, &
+        vjp_spec, ok, message) result(source)
+        type(kernel_ir_t), intent(in) :: primal_ir, jvp_ir, vjp_ir
+        type(kernel_emit_spec_t), intent(in) :: primal_spec, jvp_spec, vjp_spec
+        logical, intent(out) :: ok
+        character(:), allocatable, intent(out) :: message
+        type(str_t) :: source, jvp_source, vjp_source
+        type(kernel_emit_spec_t) :: jvp_fortran, vjp_fortran
+        character(:), allocatable :: name, tangent, adjoint, args, seeds, adjoints
+        character(:), allocatable :: rule, line
+        character(len=1), parameter :: nl = new_line("a")
+        integer :: k, n_args, n_outputs
+
+        source = str("")
+        ok = .false.
+        n_args = size(primal_spec%args)
+        n_outputs = size(primal_spec%outputs)
+        name = chars(primal_spec%name)
+        if (primal_spec%precision /= PRECISION_REAL64) then
+            message = "kernel emitter: fortad rules need precision real64"
+            return
+        end if
+        call check_grad_pair(primal_spec, vjp_spec, BACKEND_FORTRAN, ok, message)
+        if (.not. ok) return
+        ok = .false.
+        if (jvp_spec%precision /= PRECISION_REAL64 .or. &
+            chars(jvp_spec%name) == name .or. chars(jvp_spec%name) == chars(vjp_spec%name)) then
+            message = "kernel emitter: fortad rule tangent kernel needs real64 and its own name"
+            return
+        end if
+        if (size(jvp_spec%args) /= 2*n_args .or. size(jvp_spec%outputs) /= n_outputs) then
+            message = "kernel emitter: fortad rule tangent kernel takes the primal "// &
+                "arguments and one tangent per argument, and returns one tangent per output"
+            return
+        end if
+        do k = 1, n_args
+            if (chars(jvp_spec%args(k)) /= chars(primal_spec%args(k))) then
+                message = "kernel emitter: fortad rule tangent argument differs from "// &
+                    "the primal: "//chars(jvp_spec%args(k))
+                return
+            end if
+        end do
+        jvp_fortran = jvp_spec
+        jvp_fortran%target = TARGET_FORTRAN_CPU
+        vjp_fortran = vjp_spec
+        vjp_fortran%target = TARGET_FORTRAN_CPU
+        jvp_source = emit_fortran_kernel_ir(jvp_ir, jvp_fortran, ok, message)
+        if (.not. ok) return
+        vjp_source = emit_fortran_kernel_ir(vjp_ir, vjp_fortran, ok, message)
+        if (.not. ok) return
+
+        ! Statement templates: $k is the k-th actual argument of a call of the
+        ! primal, $kd its tangent and $kb its adjoint.
+        tangent = "call "//chars(jvp_spec%name)//"("
+        do k = 1, n_args
+            tangent = tangent//"$"//chars(str(k))//", "
+        end do
+        do k = 1, n_args + n_outputs
+            tangent = tangent//"$"//chars(str(k))//"d"
+            if (k < n_args + n_outputs) tangent = tangent//", "
+        end do
+        tangent = tangent//")"
+        adjoint = "call "//name//"_adjoint("
+        do k = 1, n_args
+            adjoint = adjoint//"$"//chars(str(k))//", "
+        end do
+        do k = n_args + 1, n_args + n_outputs
+            adjoint = adjoint//"$"//chars(str(k))//"b, "
+        end do
+        do k = 1, n_args
+            adjoint = adjoint//"$"//chars(str(k))//"b"
+            if (k < n_args) adjoint = adjoint//", "
+        end do
+        adjoint = adjoint//")"
+        rule = name//":"//chars(str(n_args + n_outputs))//":"//tangent//"|"//adjoint
+
+        args = ""
+        do k = 1, n_args
+            args = args//chars(primal_spec%args(k))//", "
+        end do
+        seeds = ""
+        do k = 1, n_outputs
+            seeds = seeds//chars(vjp_spec%args(n_args + k))//", "
+        end do
+        adjoints = ""
+        do k = 1, n_args
+            if (k > 1) adjoints = adjoints//", "
+            adjoints = adjoints//chars(vjp_spec%outputs(k))
+        end do
+
+        line = "! fortad rule for calls of "//name//":"//nl// &
+            "!   fortad --call-rule '"//rule//"'"//nl// &
+            "!   call fad_add_call_rule("""//name//""", "// &
+            chars(str(n_args + n_outputs))//", &"//nl// &
+            "!       tangent=[character(len=256) :: """//tangent//"""], &"//nl// &
+            "!       adjoint=[character(len=256) :: """//adjoint//"""])"//nl//nl
+        ! The rule lines stay whole so they can be copied; the wrapper is wrapped.
+        source = str(line//chars(jvp_source)//nl//chars(vjp_source)//nl// &
+            wrap_fortran_source( &
+            "!> Adds the reverse derivative of "//name//" to the input adjoints."//nl// &
+            "subroutine "//name//"_adjoint("//args//seeds//adjoints//")"//nl// &
+            "    use, intrinsic :: iso_fortran_env, only: real64"//nl// &
+            "    implicit none"//nl// &
+            "    real(real64), intent(in) :: "//args//seeds(:len(seeds) - 2)//nl// &
+            "    real(real64), intent(inout) :: "//adjoints//nl// &
+            "    real(real64) :: fortgen_increment("//chars(str(n_args))//")"//nl// &
+            "    call "//chars(vjp_spec%name)//"("//args//seeds//increments(n_args)//")"//nl// &
+            accumulate_lines(vjp_spec, n_args)// &
+            "end subroutine "//name//"_adjoint"//nl))
+        ok = .true.
+
+    contains
+
+        function increments(n) result(text)
+            integer, intent(in) :: n
+            character(:), allocatable :: text
+            integer :: j
+
+            text = ""
+            do j = 1, n
+                if (j > 1) text = text//", "
+                text = text//"fortgen_increment("//chars(str(j))//")"
+            end do
+        end function increments
+
+        function accumulate_lines(spec, n) result(text)
+            type(kernel_emit_spec_t), intent(in) :: spec
+            integer, intent(in) :: n
+            character(:), allocatable :: text
+            integer :: j
+
+            text = ""
+            do j = 1, n
+                text = text//"    "//chars(spec%outputs(j))//" = "// &
+                    chars(spec%outputs(j))//" + fortgen_increment("//chars(str(j))//")"//nl
+            end do
+        end function accumulate_lines
+    end function emit_fortad_rule_ir
 
     !> The reverse-derivative kernel takes the primal arguments, then one
     !> adjoint per primal output, and returns one adjoint per primal argument.

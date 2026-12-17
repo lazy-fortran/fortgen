@@ -6,15 +6,15 @@ program fortgen_codegen
         emit_cuda_device_ir, emit_cuda_batch_ir, emit_python_kernel_ir, &
         emit_metal_device_ir, emit_jax_kernel_ir, emit_fortran_batch_ir, emit_jax_batch_ir, &
         emit_warp_kernel_ir, emit_warp_batch_ir, emit_warp_grad_ir, emit_torch_kernel_ir, &
-        emit_jax_grad_ir, emit_torch_grad_ir, TARGET_CUDA, TARGET_METAL, TARGET_DEFAULT
+        emit_jax_grad_ir, emit_torch_grad_ir, emit_fortad_rule_ir, TARGET_CUDA, TARGET_METAL, TARGET_DEFAULT
     use fortgen_string, only: str_t, chars
     implicit none
 
-    type(kernel_ir_t) :: ir, vjp_ir
-    type(kernel_emit_spec_t) :: spec, vjp_spec
+    type(kernel_ir_t) :: ir, vjp_ir, jvp_ir
+    type(kernel_emit_spec_t) :: spec, vjp_spec, jvp_spec
     type(str_t) :: source
     character(len=32) :: backend
-    character(len=2048) :: input_path, output_path, vjp_path
+    character(len=2048) :: input_path, output_path, vjp_path, jvp_path
     character(:), allocatable :: message
     integer :: narg, unit, ios, first_output
     logical :: ok
@@ -25,10 +25,12 @@ program fortgen_codegen
     ! The -grad backends read the reverse-derivative kernel as a second input.
     first_output = 3
     if (is_grad(trim(backend))) first_output = 4
+    if (trim(backend) == "fortad-rule") first_output = 5
     if (narg < first_output - 1 .or. narg > first_output) then
         write(error_unit, "(a)") "usage: fortgen-codegen fortran|fortran-batch|cuda|cuda-batch|metal|python|jax|jax-batch|"// &
             "warp|warp-batch|torch INPUT [OUTPUT]"
         write(error_unit, "(a)") "       fortgen-codegen jax-grad|torch-grad|warp-grad INPUT VJP_INPUT [OUTPUT]"
+        write(error_unit, "(a)") "       fortgen-codegen fortad-rule INPUT JVP_INPUT VJP_INPUT [OUTPUT]"
         error stop 2
     end if
     call get_command_argument(2, input_path)
@@ -88,9 +90,16 @@ program fortgen_codegen
                 source = emit_warp_grad_ir(ir, spec, vjp_ir, vjp_spec, ok, message)
             end select
         end if
+    case ("fortad-rule")
+        call get_command_argument(3, jvp_path)
+        call get_command_argument(4, vjp_path)
+        call read_kernel_ir_file(trim(jvp_path), jvp_ir, jvp_spec, ok, message)
+        if (ok) call read_kernel_ir_file(trim(vjp_path), vjp_ir, vjp_spec, ok, message)
+        if (ok) source = emit_fortad_rule_ir(ir, spec, jvp_ir, jvp_spec, vjp_ir, &
+            vjp_spec, ok, message)
     case default
         write(error_unit, "(a)") "fortgen-codegen: backend must be fortran, fortran-batch, cuda, cuda-batch, "// &
-            "metal, python, jax, jax-batch, jax-grad, warp, warp-batch, warp-grad, torch or torch-grad"
+            "metal, python, jax, jax-batch, jax-grad, warp, warp-batch, warp-grad, torch, torch-grad or fortad-rule"
         error stop 2
     end select
     if (.not. ok) then

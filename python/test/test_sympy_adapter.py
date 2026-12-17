@@ -130,7 +130,8 @@ def test_sympy_to_jax_values_and_gradient(gradient):
     for i in range(3):
         a, b = float(xv[i]), float(yv[i])
         for got, want in ((values[i], f(a, b)), (gx[i], fx(a, b)), (gy[i], fy(a, b))):
-            assert math.isclose(float(got), want, rel_tol=1e-14, abs_tol=1e-14)
+            assert math.isclose(float(got.detach()) if hasattr(got, "detach") else float(got),
+                                want, rel_tol=1e-14, abs_tol=1e-14)
 
 
 @pytest.mark.parametrize("gradient", [False, True])
@@ -155,4 +156,34 @@ def test_sympy_to_torch_values_and_gradient(gradient):
         a, b = float(xs[i].detach()), float(ys[i].detach())
         for got, want in ((values[i], f(a, b)), (xs.grad[i], fx(a, b)),
                           (ys.grad[i], fy(a, b))):
-            assert math.isclose(float(got), want, rel_tol=1e-14, abs_tol=1e-14)
+            assert math.isclose(float(got.detach()) if hasattr(got, "detach") else float(got),
+                                want, rel_tol=1e-14, abs_tol=1e-14)
+
+
+def test_sympy_fortad_rule_compiles_and_matches_diff(tmp_path):
+    compiler = shutil.which("gfortran")
+    if not compiler:
+        pytest.skip("gfortran is not installed")
+    x, y, expression = _fixture()
+    k = kernel({"f": expression}, args=[x, y], name="rule_fixture")
+    rule = k.emit_fortad_rule()
+    assert "fortad --call-rule 'rule_fixture:3:call rule_fixture_jvp($1, $2, $1d, $2d, $3d)" in rule
+    (tmp_path/"rule.f90").write_text(rule)
+    (tmp_path/"driver.f90").write_text(
+        "program driver\n"
+        "    implicit none\n"
+        "    real(8) :: fd, ax, ay\n"
+        "    external :: rule_fixture_jvp, rule_fixture_adjoint\n"
+        "    call rule_fixture_jvp(0.75d0, -0.5d0, 1.0d0, 0.0d0, fd)\n"
+        "    ax = 1.0d0; ay = 2.0d0\n"
+        "    call rule_fixture_adjoint(0.75d0, -0.5d0, 1.0d0, ax, ay)\n"
+        "    print '(3es25.17)', fd, ax, ay\n"
+        "end program driver\n")
+    subprocess.run([compiler, "-O2", "-fno-fast-math", str(tmp_path/"rule.f90"),
+                    str(tmp_path/"driver.f90"), "-o", str(tmp_path/"run")], check=True)
+    fd, ax, ay = map(float, subprocess.check_output([str(tmp_path/"run")], text=True).split())
+    fx = float(sp.diff(expression, x).subs({x: 0.75, y: -0.5}))
+    fy = float(sp.diff(expression, y).subs({x: 0.75, y: -0.5}))
+    assert math.isclose(fd, fx, rel_tol=1e-14)
+    assert math.isclose(ax, 1.0 + fx, rel_tol=1e-14)
+    assert math.isclose(ay, 2.0 + fy, rel_tol=1e-14)

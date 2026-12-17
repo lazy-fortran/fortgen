@@ -166,6 +166,30 @@ class Kernel:
         return Kernel(grads, args=[*self.args, *adjoints],
                       name=name or self.name + "_vjp", precision=self.precision)
 
+    def jvp(self, name=None):
+        """Forward derivative as a kernel: the arguments, then `<argument>_d`
+        per argument, returning sum_i d(output)/d(argument_i) <argument_i>_d
+        per output, named `<output>_d`."""
+        import sympy as sp
+
+        taken = set(self._arg_names) | {n for n, _ in self.outputs}
+        tangents = []
+        for arg in self.args:
+            tangent = str(arg) + "_d"
+            while tangent in taken:
+                tangent += "_"
+            taken.add(tangent)
+            tangents.append(sp.Symbol(tangent, real=True))
+        outputs = {}
+        for out_name, expression in self.outputs:
+            out = out_name + "_d"
+            while out in taken or out in outputs:
+                out += "_"
+            outputs[out] = sp.Add(*(t*sp.diff(expression, a)
+                                    for a, t in zip(self.args, tangents)))
+        return Kernel(outputs, args=[*self.args, *tangents],
+                      name=name or self.name + "_jvp", precision=self.precision)
+
     def emit(self, backend="fortran"):
         targets = {"fortran": "fortran_cpu", "cuda": "cuda"}
         for framework in ("jax", "torch", "warp"):
@@ -200,6 +224,23 @@ class Kernel:
         """Warp `@wp.func`. With `gradient`, also the `@wp.func_grad` built
         from the symbolic reverse derivative, which `wp.Tape` then uses."""
         return self.emit("warp-grad" if gradient else "warp")
+
+    def emit_fortad_rule(self):
+        """Fortran tangent and adjoint routines of the kernel for a fortad
+        call rule, with the rule in the header; see `fortad-rule`."""
+        command = shlex.split(os.environ.get("FORTGEN_CODEGEN", "fortgen-codegen"))
+        with tempfile.TemporaryDirectory() as td:
+            paths = []
+            for label, kernel_ in (("kernel", self), ("jvp", self.jvp()),
+                                   ("vjp", self.vjp())):
+                path = Path(td)/f"{label}.fgir"
+                path.write_text(kernel_.to_ir(target="default"), encoding="utf-8")
+                paths.append(str(path))
+            proc = subprocess.run([*command, "fortad-rule", *paths],
+                                  check=False, text=True, capture_output=True)
+        if proc.returncode:
+            raise RuntimeError(proc.stderr.strip() or "fortgen-codegen failed")
+        return proc.stdout
 
     def emit_jax(self, *, gradient=False):
         """`jax.numpy` function. With `gradient`, a `jax.custom_vjp` function
