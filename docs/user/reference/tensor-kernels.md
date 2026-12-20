@@ -45,7 +45,8 @@ The emitted module is `NAME_module`, exporting `NAME(nc,u,b,db,coef,y)`:
   `nt=1` for shared tables and `nt=nc` for cell tables. The latter allows
   non-uniform spline cells, without prescribing their basis construction.
 - `coef(batch,nq**d,ncoeff)` follows the leaf's coefficient input order.
-- Tensor flattening has direction 1 fastest. Only active cells are written.
+- Tensor flattening has direction 1 fastest. Only active cells are written, so
+  `y` is `intent(inout)` and rows past `nc` keep their values.
   Inputs and outputs must not alias.
 
 All contraction and copy loops carry `!$omp simd` across cells. The scalar leaf

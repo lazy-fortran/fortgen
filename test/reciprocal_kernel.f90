@@ -2,7 +2,7 @@
 ! Generator: fortgen-codegen
 ! Regenerate with: fortgen-codegen
 
-subroutine reciprocal_kernel(x, dx, seed, value, square, cube, tangent, adjoint)
+pure subroutine reciprocal_kernel(x, dx, seed, value, square, cube, tangent, adjoint)
     use, intrinsic :: iso_fortran_env, only: real64
     implicit none
     real(real64), intent(in) :: x, dx, seed

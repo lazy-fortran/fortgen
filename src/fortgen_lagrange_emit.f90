@@ -136,6 +136,12 @@ contains
         end do
         call declare_contraction(spec, b)
         if (spec%target == TARGET_FORTRAN_OPENACC) call b%line('!$acc routine seq')
+        if (.not. spec%gradient) then
+            ! The spacings scale only the gradient; the interface keeps them.
+            do j = 1, d
+                call b%line('associate (unused => h'//itoa(j)//'); end associate')
+            end do
+        end if
         do j = 1, d
             call emit_weights(spec, j, b)
         end do

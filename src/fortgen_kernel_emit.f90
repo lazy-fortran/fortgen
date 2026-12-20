@@ -49,6 +49,8 @@ module fortgen_kernel_emit
     public :: PRECISION_REAL64, PRECISION_REAL32, PRECISION_MIXED
     public :: precision_name
 
+    !> Rows per block of a threaded batch.
+    integer, parameter :: BATCH_BLOCK = 1024
     integer, parameter :: TARGET_DEFAULT = TARGET_DEFAULT_VALUE
     integer, parameter :: TARGET_FORTRAN_CPU = TARGET_FORTRAN_CPU_VALUE
     integer, parameter :: TARGET_FORTRAN_OPENMP_TARGET = TARGET_FORTRAN_OPENMP_TARGET_VALUE
@@ -88,7 +90,10 @@ module fortgen_kernel_emit
         integer :: target = TARGET_DEFAULT
         type(kernel_emission_policy_t) :: policy
         integer :: precision = PRECISION_REAL64
-        logical :: pure_procedure = .false.
+        !> Fortran kernels are pure, and elemental when every dummy is scalar.
+        !> A threaded batch keeps its OpenMP loop in an impure driver around
+        !> the pure column kernel.
+        logical :: pure_procedure = .true.
         type(str_t) :: special_module
         type(str_t) :: producer
         type(str_t) :: generator
@@ -349,10 +354,6 @@ contains
                 message = "kernel emitter: Fortran batch emission needs a host target"
                 return
             end if
-            if (spec%pure_procedure .and. spec%batch_threaded) then
-                message = "kernel emitter: a threaded batch cannot be pure"
-                return
-            end if
         end if
         ok = .true.
     end subroutine check_batch_spec
@@ -383,7 +384,8 @@ contains
         name = chars(spec%name)//"_batch"
         inner = chars(spec%name)//"_columns"
         temps = temporary_names(ir, spec, skip_nodes, &
-            [str("batch_n"), str("batch_i"), str(name), str(inner), layout%names])
+            [str("batch_n"), str("batch_i"), str("batch_lo"), str("batch_hi"), str(name), &
+            str(inner), layout%names])
         pure_prefix = ""
         if (spec%pure_procedure) pure_prefix = "pure "
         in_kind = "real(real64)"
@@ -413,7 +415,11 @@ contains
         call b%newline()
         call append_provenance(b, spec, "!")
         call append_name_mapping(b, original_names, emitted_names, changed_names, "!")
-        call b%append(pure_prefix//"subroutine "//name//"(batch_n")
+        if (spec%batch_threaded) then
+            call b%append("subroutine "//name//"(batch_n")
+        else
+            call b%append(pure_prefix//"subroutine "//name//"(batch_n")
+        end if
         do g = 1, size(layout%names)
             call b%append(", "//chars(layout%names(g)))
         end do
@@ -444,22 +450,37 @@ contains
             call b%append("    "//in_kind//", intent(in) :: "//chars(spec%args(j)))
             call b%newline()
         end do
-        call b%newline()
-        ! Columns of a group are contiguous sections and pass without a copy.
-        call b%append("    call "//inner//"(batch_n")
-        do j = 1, size(spec%args)
-            g = layout%arg_group(j)
-            if (g == 0) then
-                call b%append(", "//chars(spec%args(j)))
-            else
-                call b%append(", "//group_section(g, layout%arg_column(j)))
-            end if
-        end do
-        do k = 1, size(spec%outputs)
-            call b%append(", "//group_section(layout%output_group(k), layout%output_column(k)))
-        end do
-        call b%append(")")
-        call b%newline()
+        if (spec%batch_threaded) then
+            ! Threads take disjoint blocks of rows; each block runs the pure
+            ! column kernel.
+            call b%append("    integer :: batch_lo, batch_hi")
+            call b%newline()
+            call b%newline()
+            call b%append("    !$omp parallel do schedule(static) default(none) private(batch_hi) "// &
+                "shared(batch_n")
+            do g = 1, size(layout%names)
+                call b%append(", "//chars(layout%names(g)))
+            end do
+            do j = 1, size(spec%args)
+                if (.not. varying(j)) call b%append(", "//chars(spec%args(j)))
+            end do
+            call b%append(")")
+            call b%newline()
+            call b%append("    do batch_lo = 1, batch_n, "//chars(str(BATCH_BLOCK)))
+            call b%newline()
+            call b%append("        batch_hi = min(batch_n, batch_lo + "// &
+                chars(str(BATCH_BLOCK - 1))//")")
+            call b%newline()
+            call append_inner_call("        ", "batch_hi - batch_lo + 1", "batch_lo:batch_hi")
+            call b%append("    end do")
+            call b%newline()
+            call b%append("    !$omp end parallel do")
+            call b%newline()
+        else
+            call b%newline()
+            ! Columns of a group are contiguous sections and pass without a copy.
+            call append_inner_call("    ", "batch_n", ":")
+        end if
         call b%newline()
         call b%append("contains")
         call b%newline()
@@ -502,19 +523,6 @@ contains
             call b%newline()
         end if
         call b%newline()
-        if (spec%batch_threaded) then
-            ! Temporaries are private to each thread, the columns shared.
-            call b%append("        !$omp parallel do schedule(static) default(private) "// &
-                "shared(batch_n")
-            do j = 1, size(spec%args)
-                call b%append(", "//chars(spec%args(j)))
-            end do
-            do k = 1, size(spec%outputs)
-                call b%append(", "//chars(spec%outputs(k)))
-            end do
-            call b%append(")")
-            call b%newline()
-        end if
         call b%append("        do batch_i = 1, batch_n")
         call b%newline()
         ! Outputs that are atoms are stored first, the others as soon as
@@ -538,10 +546,6 @@ contains
         end do
         call b%append("        end do")
         call b%newline()
-        if (spec%batch_threaded) then
-            call b%append("        !$omp end parallel do")
-            call b%newline()
-        end if
         call b%append("    end subroutine "//inner)
         call b%newline()
         call b%append("end subroutine "//name)
@@ -550,16 +554,39 @@ contains
 
     contains
 
-        function group_section(group, column) result(text)
+        function group_section(group, column, rows) result(text)
             integer, intent(in) :: group, column
+            character(*), intent(in) :: rows
             character(:), allocatable :: text
 
             if (layout%widths(group) == 0) then
                 text = chars(layout%names(group))
+                if (rows /= ":") text = text//"("//rows//")"
             else
-                text = chars(layout%names(group))//"(:, "//chars(str(column))//")"
+                text = chars(layout%names(group))//"("//rows//", "//chars(str(column))//")"
             end if
         end function group_section
+
+        subroutine append_inner_call(indent, n, rows)
+            character(*), intent(in) :: indent, n, rows
+            integer :: jj, kk, gg
+
+            call b%append(indent//"call "//inner//"("//n)
+            do jj = 1, size(spec%args)
+                gg = layout%arg_group(jj)
+                if (gg == 0) then
+                    call b%append(", "//chars(spec%args(jj)))
+                else
+                    call b%append(", "//group_section(gg, layout%arg_column(jj), rows))
+                end if
+            end do
+            do kk = 1, size(spec%outputs)
+                call b%append(", "//group_section(layout%output_group(kk), &
+                    layout%output_column(kk), rows))
+            end do
+            call b%append(")")
+            call b%newline()
+        end subroutine append_inner_call
 
         subroutine append_output_store(output)
             integer, intent(in) :: output
@@ -1293,13 +1320,27 @@ contains
             "!   call fad_add_call_rule("""//name//""", intents="""//intents//""", &"//nl// &
             "!       tangent=[character(len=256) :: """//tangent//"""], &"//nl// &
             "!       adjoint=[character(len=256) :: """//adjoint//"""])"//nl//nl
+        if (len(rule) > 100) then
+            ! Source lines hold at most 132 characters (F2018 6.3.2.1): the rule
+            ! goes into pieces that a shell or the compiler joins again.
+            line = "! fortad rule for calls of "//name//":"//nl// &
+                "!   fortad --call-rule \"//nl// &
+                shell_pieces(rule)//nl// &
+                "!   call fad_add_call_rule("""//name//""", intents="""//intents// &
+                """, &"//nl// &
+                "!       tangent=[character(len=256) :: "//fortran_pieces(tangent)// &
+                "], &"//nl// &
+                "!       adjoint=[character(len=256) :: "//fortran_pieces(adjoint)// &
+                "])"//nl//nl
+        end if
         ! The rule lines stay whole so they can be copied; the wrapper is wrapped.
         source = str(line//chars(jvp_source)//nl//chars(vjp_source)//nl// &
             wrap_fortran_source( &
             "!> Adds the reverse derivative of "//name//" to the input adjoints."//nl// &
-            "subroutine "//name//"_adjoint("//args//seeds//adjoints//")"//nl// &
+            "pure subroutine "//name//"_adjoint("//args//seeds//adjoints//")"//nl// &
             "    use, intrinsic :: iso_fortran_env, only: real64"//nl// &
             "    implicit none"//nl// &
+            vjp_interface()// &
             "    real(real64), intent(in) :: "//args//seeds(:len(seeds) - 2)//nl// &
             "    real(real64), intent(inout) :: "//adjoints//nl// &
             "    real(real64) :: fortgen_increment("//chars(str(n_args))//")"//nl// &
@@ -1309,6 +1350,64 @@ contains
         ok = .true.
 
     contains
+
+        function shell_pieces(text) result(lines)
+            !! '...'\ pieces of at most 100 characters, one per comment line,
+            !! which a shell joins into one word.
+            character(*), intent(in) :: text
+            character(:), allocatable :: lines
+            integer :: at, finish
+
+            lines = ""
+            at = 1
+            do while (at <= len(text))
+                finish = min(len(text), at + 99)
+                if (len(lines) > 0) lines = lines//"\"//nl
+                lines = lines//"!'"//text(at:finish)//"'"
+                at = finish + 1
+            end do
+        end function shell_pieces
+
+        function fortran_pieces(text) result(lines)
+            !! "..." // & pieces of at most 100 characters on comment lines.
+            character(*), intent(in) :: text
+            character(:), allocatable :: lines
+            integer :: at, finish
+
+            lines = ""
+            at = 1
+            do while (at <= len(text))
+                finish = min(len(text), at + 99)
+                if (len(lines) > 0) lines = lines//" // &"//nl//"!           "
+                lines = lines//'"'//text(at:finish)//'"'
+                at = finish + 1
+            end do
+        end function fortran_pieces
+
+        function vjp_interface() result(text)
+            !! Explicit interface of the external reverse kernel.
+            character(:), allocatable :: text, inputs, outputs
+            integer :: j
+
+            inputs = ""
+            do j = 1, size(vjp_spec%args)
+                if (j > 1) inputs = inputs//", "
+                inputs = inputs//chars(vjp_spec%args(j))
+            end do
+            outputs = ""
+            do j = 1, size(vjp_spec%outputs)
+                if (j > 1) outputs = outputs//", "
+                outputs = outputs//chars(vjp_spec%outputs(j))
+            end do
+            text = "    interface"//nl// &
+                "        pure subroutine "//chars(vjp_spec%name)//"("//inputs//", "// &
+                outputs//")"//nl// &
+                "            import :: real64"//nl// &
+                "            real(real64), intent(in) :: "//inputs//nl// &
+                "            real(real64), intent(out) :: "//outputs//nl// &
+                "        end subroutine "//chars(vjp_spec%name)//nl// &
+                "    end interface"//nl
+        end function vjp_interface
 
         function increments(n) result(text)
             integer, intent(in) :: n
@@ -2056,6 +2155,8 @@ contains
             call b%newline()
             call append_provenance(b, spec, "!")
             call append_name_mapping(b, original_names, emitted_names, changed_names, "!")
+            ! An external procedure: elemental would require an explicit
+            ! interface in every caller.
             if (spec%pure_procedure) call b%append("pure ")
             call b%append("subroutine ")
             call b%append(chars(spec%name))

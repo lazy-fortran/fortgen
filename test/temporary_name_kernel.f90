@@ -2,7 +2,7 @@
 ! Generator: 
 ! Regenerate with: fo exec 
 
-subroutine temporary_name_kernel(x, y, value)
+pure subroutine temporary_name_kernel(x, y, value)
     use, intrinsic :: iso_fortran_env, only: real64
     implicit none
     real(real64), intent(in) :: x, y
@@ -17,7 +17,7 @@ end subroutine temporary_name_kernel
 ! Generator: 
 ! Regenerate with: fo exec 
 
-subroutine temporary_name_kernel_large(x, y, value)
+pure subroutine temporary_name_kernel_large(x, y, value)
     use, intrinsic :: iso_fortran_env, only: real64
     implicit none
     real(real64), intent(in) :: x, y

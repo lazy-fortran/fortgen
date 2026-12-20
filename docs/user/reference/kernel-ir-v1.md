@@ -80,7 +80,7 @@ these records refuses the file.
 
 | Backend | Batch entry point |
 |---|---|
-| Fortran (`fortran-batch`) | `name_batch(batch_n, groups..., uniforms...)` passes the group columns to an internal procedure with one rank-one dummy per argument and output, whose loop evaluates the kernel body in place |
+| Fortran (`fortran-batch`) | `name_batch(batch_n, groups..., uniforms...)` passes the group columns to a pure internal procedure with one rank-one dummy per argument and output, whose loop evaluates the kernel body in place. A threaded batch passes blocks of 1024 rows to it from an OpenMP loop |
 | CUDA (`cuda-batch`) | one thread per point. Column `c` of a group at `group[(c - 1)*batch_n + i]` |
 | JAX (`jax-batch`) | `name_batch(input groups..., uniforms...)` maps the leaf over the rows with `jax.vmap` and returns the output groups |
 | Warp (`warp-batch`) | `@wp.kernel` `name_batch(groups..., uniforms...)`, one thread per point. Row `wp.tid()` of each group array |

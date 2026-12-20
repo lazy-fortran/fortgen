@@ -3,7 +3,7 @@ program test_batch_compiled
     !! bitwise against the scalar leaf emitted from the same IR.
     use, intrinsic :: iso_fortran_env, only: real64, real128
     implicit none
-    integer, parameter :: n = 65
+    integer, parameter :: n = @BATCH_N@
     integer :: i
     real(real64) :: pts(n, 2), fg(n, 2), hv(n), a, f, g, h, x, y
     real(real128) :: xr, yr, ar, want(3), got(3), tolerance
@@ -45,5 +45,5 @@ program test_batch_compiled
         if (f /= fg(i, 2) .or. g /= fg(i, 1) .or. h /= hv(i)) error stop &
             "batch differs from the scalar leaf"
     end do
-    print *, "batch kernel: 65 points match real128 and the scalar leaf"
+    print *, "batch kernel: all points match real128 and the scalar leaf"
 end program test_batch_compiled

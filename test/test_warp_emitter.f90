@@ -217,9 +217,12 @@ program test_warp_emitter
         message)
     call require(ok, message)
     text = chars(source)
-    call require(index(text, "!   fortad --call-rule 'warp_grad:in,in,out,out:call warp_grad_jvp($1, $2, "// &
-        "$1d, $2d, $3d, $4d)|call warp_grad_adjoint($1, $2, $3b, $4b, $1b, $2b)'") > 0, &
+    ! A rule longer than a source line comes in pieces that a shell joins.
+    call require(index(text, "!   fortad --call-rule \") > 0 .and. &
+        joined_pieces(text) == "warp_grad:in,in,out,out:call warp_grad_jvp($1, $2, "// &
+        "$1d, $2d, $3d, $4d)|call warp_grad_adjoint($1, $2, $3b, $4b, $1b, $2b)", &
         "fortad rule line")
+    call require(maxval(line_lengths(text)) <= 132, "rule source lines fit 132 columns")
     call require(index(text, "    adj_x = adj_x + fortgen_increment(1)") > 0, &
         "adjoint does not accumulate")
     changed = jvp_spec
@@ -267,4 +270,41 @@ contains
             error stop 1
         end if
     end subroutine require
+    function joined_pieces(text) result(joined)
+        !! The shell word of the comment lines !'...'\ in text.
+        character(*), intent(in) :: text
+        character(:), allocatable :: joined
+        integer :: at, finish, close_at
+
+        joined = ""
+        at = 1
+        do
+            finish = index(text(at:), new_line("a"))
+            if (finish == 0) exit
+            finish = at + finish - 2
+            if (finish - at >= 2) then
+                if (text(at:at + 1) == "!'") then
+                    close_at = index(text(at + 2:finish), "'", back=.true.)
+                    joined = joined//text(at + 2:at + close_at)
+                end if
+            end if
+            at = finish + 2
+        end do
+    end function joined_pieces
+
+    function line_lengths(text) result(lengths)
+        character(*), intent(in) :: text
+        integer, allocatable :: lengths(:)
+        integer :: at, finish
+
+        allocate (lengths(0))
+        at = 1
+        do while (at <= len(text))
+            finish = index(text(at:), new_line("a"))
+            if (finish == 0) finish = len(text) - at + 2
+            lengths = [lengths, finish - 1]
+            at = at + finish
+        end do
+    end function line_lengths
+
 end program test_warp_emitter
