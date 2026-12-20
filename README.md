@@ -59,7 +59,7 @@ fortgen-codegen fortran gauss.fgir
 ! Generator: fortgen-codegen
 ! Regenerate with: fortgen-codegen
 
-subroutine gauss(x, s, g, dg)
+pure subroutine gauss(x, s, g, dg)
     use, intrinsic :: iso_fortran_env, only: real64
     implicit none
     real(real64), intent(in) :: x, s
