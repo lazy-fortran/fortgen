@@ -304,7 +304,8 @@ contains
         call validate(mapped_ir, mapped_spec, BACKEND_FORTRAN, ok, message)
         if (.not. ok) return
         call validate_batch_layout(spec%layout, mapped_spec%args, mapped_spec%outputs, &
-            [character(len=64) :: "batch_n", "batch_i", chars(spec%name)//"_batch", &
+            [character(len=64) :: "batch_n", "batch_i", "batch_lo", "batch_hi", &
+            chars(spec%name)//"_batch", &
             chars(spec%name)//"_columns"], ok, message)
         if (.not. ok) return
         do k = 1, size(mapped_spec%args) + size(mapped_spec%outputs)
@@ -313,7 +314,9 @@ contains
             else
                 name = chars(mapped_spec%outputs(k - size(mapped_spec%args)))
             end if
-            if (same_fortran_name(name, "batch_n") .or. same_fortran_name(name, "batch_i")) then
+            if (same_fortran_name(name, "batch_n") .or. same_fortran_name(name, "batch_i") &
+                .or. same_fortran_name(name, "batch_lo") .or. &
+                same_fortran_name(name, "batch_hi")) then
                 ok = .false.
                 message = "kernel emitter: name is reserved by the batch loop: "//name
                 return

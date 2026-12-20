@@ -79,6 +79,10 @@ program test_batch_emitter
     call require(index(text, "pure subroutine batch_kernel_batch") == 0 .and. &
         index(text, "pure subroutine batch_kernel_columns") > 0, &
         "only the threaded driver is impure")
+    changed%layout%names(1) = str("batch_hi")
+    source = emit_fortran_batch_ir(ir, changed, ok, message)
+    call require(.not. ok .and. index(message, "batch_hi") > 0, &
+        "a group named like a block bound of the driver is refused")
 
     changed = spec
     changed%target = TARGET_CUDA
