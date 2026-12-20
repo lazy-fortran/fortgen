@@ -331,8 +331,9 @@ if(FORTGEN_BUILD_TESTING)
                 ${CMAKE_CURRENT_BINARY_DIR}/batch_kernel_${form}.f90
             DEPENDS fortgen-codegen test/batch_kernel.fgir VERBATIM)
     endforeach()
+    set(BATCH_N 65)
     configure_file(test/test_batch_compiled.f90.in
-        ${CMAKE_CURRENT_BINARY_DIR}/test_batch_compiled.f90 COPYONLY)
+        ${CMAKE_CURRENT_BINARY_DIR}/test_batch_compiled.f90 @ONLY)
     add_executable(test_batch_compiled
         ${CMAKE_CURRENT_BINARY_DIR}/test_batch_compiled.f90
         ${CMAKE_CURRENT_BINARY_DIR}/batch_kernel_fortran.f90
@@ -342,6 +343,51 @@ if(FORTGEN_BUILD_TESTING)
         target_compile_options(test_batch_compiled PRIVATE -ffp-contract=off)
     endif()
     add_test(NAME batch_compiled COMMAND test_batch_compiled)
+    # The threaded batch over several blocks of rows on several threads.
+    add_executable(generate_threaded_batch test/generate_threaded_batch.f90)
+    target_link_libraries(generate_threaded_batch PRIVATE fortgen)
+    add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/batch_kernel_threaded.f90
+        COMMAND generate_threaded_batch ${CMAKE_CURRENT_SOURCE_DIR}/test/batch_kernel.fgir
+            ${CMAKE_CURRENT_BINARY_DIR}/batch_kernel_threaded.f90
+        DEPENDS generate_threaded_batch test/batch_kernel.fgir VERBATIM)
+    set(BATCH_N 2500)
+    configure_file(test/test_batch_compiled.f90.in
+        ${CMAKE_CURRENT_BINARY_DIR}/test_batch_threaded.f90 @ONLY)
+    add_executable(test_batch_threaded
+        ${CMAKE_CURRENT_BINARY_DIR}/test_batch_threaded.f90
+        ${CMAKE_CURRENT_BINARY_DIR}/batch_kernel_fortran.f90
+        ${CMAKE_CURRENT_BINARY_DIR}/batch_kernel_threaded.f90)
+    target_link_libraries(test_batch_threaded PRIVATE OpenMP::OpenMP_Fortran)
+    if(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(test_batch_threaded PRIVATE -ffp-contract=off)
+    endif()
+    add_test(NAME batch_threaded COMMAND test_batch_threaded)
+    set_tests_properties(batch_threaded PROPERTIES ENVIRONMENT OMP_NUM_THREADS=4)
+    # Generated kernels pass fo lint without findings.
+    find_program(FO_EXECUTABLE fo)
+    if(FO_EXECUTABLE)
+        set(generated_lint_files
+            ${CMAKE_CURRENT_BINARY_DIR}/reciprocal_kernel.f90
+            ${CMAKE_CURRENT_BINARY_DIR}/linewrap_kernel.f90
+            ${CMAKE_CURRENT_BINARY_DIR}/temporary_name_kernel.f90
+            ${CMAKE_CURRENT_BINARY_DIR}/precision_family.f90
+            ${CMAKE_CURRENT_BINARY_DIR}/behavior_kernel.f90
+            ${CMAKE_CURRENT_BINARY_DIR}/mixed_correction.f90
+            ${CMAKE_CURRENT_BINARY_DIR}/batch_kernel_fortran.f90
+            ${CMAKE_CURRENT_BINARY_DIR}/batch_kernel_fortran-batch.f90
+            ${CMAKE_CURRENT_BINARY_DIR}/batch_kernel_threaded.f90
+            ${CMAKE_CURRENT_BINARY_DIR}/warp_grad_rule.f90
+            ${CMAKE_CURRENT_BINARY_DIR}/horner/horner_kernels.f90
+            ${CMAKE_CURRENT_BINARY_DIR}/lagrange/lagrange_kernels.f90
+            ${CMAKE_CURRENT_BINARY_DIR}/tensor_3_8_1_1_64.f90
+            ${CMAKE_CURRENT_BINARY_DIR}/tensor_2_4_0_0_32.f90)
+        string(REPLACE ";" "|" generated_lint_arg "${generated_lint_files}")
+        add_test(NAME generated_lint COMMAND ${CMAKE_COMMAND}
+            -DFO=${FO_EXECUTABLE} -DDIR=${CMAKE_CURRENT_BINARY_DIR}/generated_lint
+            -DFILES=${generated_lint_arg}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/lint_generated.cmake)
+    endif()
     add_executable(test_jax_emitter test/test_jax_emitter.f90)
     target_link_libraries(test_jax_emitter PRIVATE fortgen)
     add_test(NAME jax_emitter COMMAND test_jax_emitter

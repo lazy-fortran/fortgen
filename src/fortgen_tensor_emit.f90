@@ -119,7 +119,7 @@ contains
         call b%line('private')
         call b%line('public :: '//name)
         call b%line('contains')
-        call b%line('recursive subroutine '//name//'(nc, u, b, db, coef, y)')
+        call b%line('pure recursive subroutine '//name//'(nc, u, b, db, coef, y)')
         call b%line('integer, intent(in) :: nc')
         call b%line('real('//rk//'), intent(in) :: u('//nb//','//nn//')')
         call b%line('real('//rk//'), intent(in) :: b('//number(t%nq)// &
@@ -127,7 +127,9 @@ contains
         call b%line('real('//rk//'), intent(in) :: db('//number(t%nq)// &
                     ','//number(t%nloc)//','//number(t%dimension)//','//nt//')')
         call b%line('real('//rk//'), intent(in) :: coef('//nb//','//qq//','//cc//')')
-        call b%line('real('//rk//'), intent(out) :: y('//nb//','//nn//')')
+        ! Only active cells are written, so rows past nc keep the caller's
+        ! values, which intent(out) would leave undefined.
+        call b%line('real('//rk//'), intent(inout) :: y('//nb//','//nn//')')
         call b%line('real('//rk//') :: a('//nb//','//vv//'), z('//nb//','//vv//')')
         call b%line('real('//rk//') :: v('//nb//','//qq//',0:'// &
                     number(t%dimension)//'), f('//nb//','//qq//',0:'// &
@@ -141,6 +143,7 @@ contains
                         '), bl('//nb//'), prod('//nb//'), residual('//nb//')')
         end if
         call b%line('integer :: l, j, qi')
+        call b%line('!$fo require(nc >= 0 .and. nc <= '//nb//')')
         call b%line('if (nc < 0 .or. nc > '//nb//') error stop "invalid cell batch"')
         field = 'a(l,j)'
         if (t%precision == PRECISION_REAL32) field = '(a(l,j)+a_low(l,j))'

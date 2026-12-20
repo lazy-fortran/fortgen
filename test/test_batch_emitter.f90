@@ -70,11 +70,15 @@ program test_batch_emitter
     changed = spec
     changed%batch_threaded = .true.
     source = emit_fortran_batch_ir(ir, changed, ok, message)
-    call require(ok .and. index(chars(source), "!$omp parallel do schedule(static)") > 0 .and. &
-        index(chars(source), "default(private)") > 0, "threaded batch")
-    changed%pure_procedure = .true.
-    source = emit_fortran_batch_ir(ir, changed, ok, message)
-    call require(.not. ok .and. index(message, "cannot be pure") > 0, "pure threaded batch")
+    text = chars(source)
+    call require(ok, message)
+    call require(index(text, "!$omp parallel do schedule(static) default(none)") > 0 .and. &
+        index(text, "do batch_lo = 1, batch_n, 1024") > 0 .and. &
+        index(text, "call batch_kernel_columns(batch_hi - batch_lo + 1, "// &
+        "pts(batch_lo:batch_hi, 2)") > 0, "threaded batch runs the kernel on blocks of rows")
+    call require(index(text, "pure subroutine batch_kernel_batch") == 0 .and. &
+        index(text, "pure subroutine batch_kernel_columns") > 0, &
+        "only the threaded driver is impure")
 
     changed = spec
     changed%target = TARGET_CUDA

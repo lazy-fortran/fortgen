@@ -544,6 +544,11 @@ contains
         call b%line('    integer :: iq')
         if (spec%target == TARGET_FORTRAN_OPENACC) call b%line('    !$acc routine seq')
         call b%line('')
+        do j = 1, p%d
+            ! A coordinate of degree zero leaves the value constant along it.
+            if (p%n(j) == 0) call b%line('    associate (unused => '//xname(p, j)// &
+                '); end associate')
+        end do
         call b%line('    do iq = 1, '//nq_text(p))
         call b%put(body%str())
         call b%line('    end do')
