@@ -164,8 +164,26 @@ once in descending memory order. The outputs are the jets times `a!`. The code
 is straight-line apart from the quantity loop, with a handful of scalar
 accumulators per direction and no local arrays.
 
-`test_horner` compares 16 kernels (degrees 0 to 6, orders 0 to 3, fixed and
-runtime `nq`, CPU and OpenACC spellings, an explicit order list) at 25 random
+With `lanes = .true.` the emitter reduces the outermost direction first. Each
+reduction is one loop over contiguous entries, `nq*product(n(1:j-1) + 1)` for
+direction `j`, which CPU compilers vectorize. The interface is the same except
+that `c` has rank 1. The jets between two reductions are stored in local arrays, so
+this form needs `TARGET_FORTRAN_CPU` and a fixed `nq`. It pays off for few
+quantities. For four quantities the compiler already vectorizes the quantity
+loop of the default schedule. Time per call for `d = 3`, value, gradient and
+Hessian, GCC 16 with `-O3 -march=native -ffast-math` on an AMD Ryzen 9 5950X:
+
+| Degree | `nq` | Default | `lanes` |
+|---|---|---|---|
+| 5 | 1 | 83 ns | 42 ns |
+| 5 | 2 | 83 ns | 60 ns |
+| 5 | 3 | 152 ns | 97 ns |
+| 5 | 4 | 97 ns | 108 ns |
+| 3 | 1 | 25 ns | 15 ns |
+| 3 | 3 | 47 ns | 58 ns |
+
+`test_horner` compares 23 kernels (degrees 0 to 6, orders 0 to 3, fixed and
+runtime `nq`, CPU and OpenACC spellings, both schedules, an explicit order list) at 25 random
 points each with a dense monomial sum in extended precision. The error bound is
 64 ulp of the summed term magnitudes. `test_cuda_horner` repeats the comparison
 on the device under `FORTGEN_BUILD_CUDA_TESTING`.

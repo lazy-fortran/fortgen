@@ -12,25 +12,32 @@ program generate_horner_suite
         TARGET_CUDA, TARGET_METAL
     use fortgen_string, only: str, str_t, chars
     implicit none
-    integer, parameter :: NCASE = 16
-    ! d, n1, n2, n3, nq (0 = runtime), max order, rmix
-    integer, parameter :: table(7, NCASE) = reshape([ &
-        1, 5, 0, 0, 0, 3, 0, &
-        1, 5, 0, 0, 1, 2, 0, &
-        1, 0, 0, 0, 2, 2, 0, &
-        1, 1, 0, 0, 1, 3, 0, &
-        1, 6, 0, 0, 3, 1, 0, &
-        2, 3, 4, 0, 0, 2, 0, &
-        2, 5, 1, 0, 2, 3, 0, &
-        3, 5, 5, 5, 1, 0, 0, &
-        3, 5, 5, 5, 1, 1, 0, &
-        3, 5, 5, 5, 1, 2, 0, &
-        3, 5, 5, 5, 3, 2, 0, &
-        3, 5, 5, 5, 0, 2, 0, &
-        3, 5, 5, 5, 1, 2, 1, &
-        3, 2, 3, 4, 2, 3, 0, &
-        3, 3, 3, 3, 0, 1, 0, &
-        3, 5, 5, 5, 0, 0, 0], [7, NCASE])
+    integer, parameter :: NCASE = 23
+    ! d, n1, n2, n3, nq (0 = runtime), max order, rmix, lanes (Fortran only)
+    integer, parameter :: table(8, NCASE) = reshape([ &
+        1, 5, 0, 0, 0, 3, 0, 0, &
+        1, 5, 0, 0, 1, 2, 0, 0, &
+        1, 0, 0, 0, 2, 2, 0, 0, &
+        1, 1, 0, 0, 1, 3, 0, 0, &
+        1, 6, 0, 0, 3, 1, 0, 0, &
+        2, 3, 4, 0, 0, 2, 0, 0, &
+        2, 5, 1, 0, 2, 3, 0, 0, &
+        3, 5, 5, 5, 1, 0, 0, 0, &
+        3, 5, 5, 5, 1, 1, 0, 0, &
+        3, 5, 5, 5, 1, 2, 0, 0, &
+        3, 5, 5, 5, 3, 2, 0, 0, &
+        3, 5, 5, 5, 0, 2, 0, 0, &
+        3, 5, 5, 5, 1, 2, 1, 0, &
+        3, 2, 3, 4, 2, 3, 0, 0, &
+        3, 3, 3, 3, 0, 1, 0, 0, &
+        3, 5, 5, 5, 0, 0, 0, 0, &
+        1, 5, 0, 0, 1, 3, 0, 1, &
+        2, 5, 1, 0, 2, 3, 0, 1, &
+        3, 5, 5, 5, 1, 2, 0, 1, &
+        3, 5, 5, 5, 3, 2, 0, 1, &
+        3, 5, 5, 5, 1, 2, 1, 1, &
+        3, 2, 3, 4, 2, 3, 0, 1, &
+        3, 0, 3, 1, 1, 2, 0, 1], [8, NCASE])
     character(2048) :: mode, kernels_path, cases_path
     integer :: kernels, cases, i
     logical :: cuda, metal
@@ -91,6 +98,8 @@ contains
             spec%compute_type = TYPE_REAL32
         else if (cuda) then
             spec%target = TARGET_CUDA
+        else if (table(8, i) == 1) then
+            spec%lanes = .true.
         else if (mod(i, 2) == 0) then
             spec%target = TARGET_FORTRAN_OPENACC
         else
@@ -333,5 +342,16 @@ contains
         bad%compute_type = TYPE_REAL64
         s = emit_horner_kernel(bad, ok, message)
         if (ok .or. len(chars(s)) /= 0) error stop 'binary64 Metal accepted'
+        bad = spec_of(10)
+        bad%lanes = .true.
+        bad%nq = 0
+        bad%target = TARGET_FORTRAN_CPU
+        s = emit_horner_kernel(bad, ok, message)
+        if (ok .or. len(chars(s)) /= 0) error stop 'lanes with a runtime nq accepted'
+        bad = spec_of(10)
+        bad%lanes = .true.
+        bad%target = TARGET_CUDA
+        s = emit_horner_kernel(bad, ok, message)
+        if (ok .or. len(chars(s)) /= 0) error stop 'lanes on CUDA accepted'
     end subroutine
 end program generate_horner_suite
