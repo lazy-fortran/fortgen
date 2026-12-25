@@ -363,6 +363,12 @@ contains
         if (.not. take(r, text)) call fail(r, 'expected "'//text//'"')
     end subroutine expect
 
+    subroutine expect_end(r)
+        type(reader_t), intent(inout) :: r
+
+        if (r%ok .and. r%pos <= r%n_tokens) call fail(r, 'unexpected text')
+    end subroutine expect_end
+
     function name_here(r) result(text)
         type(reader_t), intent(inout) :: r
         character(:), allocatable :: text
@@ -630,7 +636,7 @@ contains
             found = [found, one]
             if (.not. take(r, ',')) exit
         end do
-        if (r%ok .and. r%pos <= r%n_tokens) call fail(r, 'unexpected text')
+        call expect_end(r)
     end subroutine read_declaration
 
     subroutine read_type(r, p)
@@ -754,6 +760,7 @@ contains
                 call expect(r, '(')
                 cond = expression(r, p, 1)
                 call expect(r, ')')
+                call expect_end(r)
                 id = add_node(r, p, N_WHILE, '', cond)
                 body = block(r, p)
                 p%nodes(id)%c = body
@@ -763,6 +770,8 @@ contains
                 lo = expression(r, p, 1)
                 call expect(r, ',')
                 hi = expression(r, p, 1)
+                if (token(r, r%pos) == ',') call fail(r, 'loops have the stride 1')
+                call expect_end(r)
                 id = add_node(r, p, N_DO, name, lo, hi)
                 body = block(r, p)
                 p%nodes(id)%c = body
@@ -795,7 +804,7 @@ contains
             right = expression(r, p, 1)
             id = add_node(r, p, N_ASSIGN, '', left, right)
         end if
-        if (r%ok .and. r%pos <= r%n_tokens) call fail(r, 'unexpected text')
+        call expect_end(r)
     end function simple
 
     recursive integer function if_block(r, p, cond) result(id)
