@@ -49,7 +49,8 @@ end do
 # Generated code
 
 - Every value is computed once, in the outermost place that needs it.
-- Loops over constant ranges are unrolled unless they contain an `exit`.
+- Loops over constant ranges are unrolled unless they contain an `exit`, or their body has
+  150 statements or more and the counter is no subscript, argument or bound.
 - A procedure of 100 statements or more that is called twice with the same constants
   stays one procedure. The same holds for a formula of 12 statements or more.
 - A table is read only where the program reads it. In lanes that skip the read, the
