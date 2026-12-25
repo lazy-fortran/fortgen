@@ -6,20 +6,21 @@ module fortgen_program_emit
     !! the lanes. A branch assigns under a mask, and is skipped where no lane takes it if
     !! it is long. A loop runs until every lane has left it. Lanes do not affect each
     !! other. Conditions are integers with all bits set or clear, because compilers turn
-    !! a merge under a logical into branches that they fail to vectorise. On a device the branches and loops are those of the program.
+    !! a merge under a logical into branches that they fail to vectorise. On a device the
+    !! branches and loops are those of the program.
     use, intrinsic :: iso_fortran_env, only: int64, real32, real64
     use fortgen_string, only: str_t, str, chars, shortest_decimal
     use fortgen_buffer, only: buffer_t
     use fortgen_layout, only: wrap_fortran_source
-    use fortgen_program_parse, only: program_t, decl_t, type_t, N_RANGE, N_INT
+    use fortgen_program_parse, only: program_t, decl_t, N_INT
     use fortgen_program_ir
     implicit none
     private
 
-    public :: emit_program_lanes, emit_lanes_support, emit_program_device, DEVICE_CUDA, DEVICE_METAL
+    public :: emit_program_lanes, emit_lanes_support, emit_program_device
+    public :: emit_type_fortran, emit_type_lanes, emit_type_device, emit_device_prelude
 
-    integer, parameter :: DEVICE_CUDA = 1, DEVICE_METAL = 2
-    integer, parameter :: FORTRAN = 0
+    integer, parameter :: FORTRAN = 0, DEVICE = 1
 
     !> Operations above which a branch is skipped if no lane takes it.
     integer, parameter :: LONG_BRANCH = 60
@@ -306,12 +307,11 @@ contains
         else if (ty == TY_SP) then
             text = text//'f'
             if (value < 0.0_real64) text = '('//text//')'
-        else if (w%dialect == DEVICE_METAL) then
+        else
+            ! The nearest double, and the nearest sum of two floats for Metal.
             high = real(value, real32)
-            text = 'double('//shortest_decimal(real(high, real64), .true.)//'f, '// &
-                shortest_decimal(value - real(high, real64), .true.)//'f)'
-        else if (value < 0.0_real64) then
-            text = '('//text//')'
+            text = 'FG_DP('//text//', '//shortest_decimal(real(high, real64), .true.)// &
+                'f, '//shortest_decimal(value - real(high, real64), .true.)//'f)'
         end if
     end function real_text
 
@@ -373,7 +373,7 @@ contains
         end if
         select case (ty)
         case (TY_SP); text = 'float'
-        case (TY_DP); text = 'double'
+        case (TY_DP); text = 'fg_double'
         case (TY_I4); text = 'int'
         case (TY_I8); text = 'FG_LONG'
         case default; text = 'bool'
@@ -487,15 +487,15 @@ contains
         procedures = b%str()
     end subroutine emit_lanes_support
 
-    !> `subroutine NAME(arguments)` for a module that has the kinds sp, dp, i8 and int32,
-    !> the constant lanes, and the types of the arguments with their members, those of
-    !> varying arguments with the lanes as first dimension.
+    !> `subroutine NAME(arguments)` for a module that uses iso_c_binding and has the kinds
+    !> sp, dp, i8 and int32, the constant lanes and the types of emit_type_fortran for
+    !> uniform and of emit_type_lanes for varying arguments.
     subroutine emit_program_lanes(f, source)
         type(flat_t), intent(in) :: f
         character(:), allocatable, intent(out) :: source
         type(writer_t) :: w
         type(buffer_t) :: b
-        character(:), allocatable :: line, tables, dummies
+        character(:), allocatable :: line, dummies
         integer :: k, s
 
         w%f = f
@@ -509,22 +509,30 @@ contains
             if (k > 1) line = line//', '
             line = line//f%args(k)%name
         end do
-        tables = ''
         dummies = ''
         do k = 1, f%n_var
             if (f%var(k)%class /= V_TABLE) cycle
-            tables = tables//', '//f%args(f%var(k)%arg)%name//'%'//f%var(k)%member
             dummies = dummies//', '//variable_text(w, k, .false.)
         end do
-        call b%line('    pure subroutine '//f%name//'('//line//')')
+        call b%line('    subroutine '//f%name//'('//line//')')
         call put_arguments()
+        do k = 1, f%n_var
+            if (f%var(k)%class /= V_TABLE) cycle
+            call b%line('        '//type_text(w, f%var(k)%ty)// &
+                ', pointer, contiguous :: '//variable_text(w, k, .false.)//'(:)')
+        end do
         call b%line('')
-        call b%line('        call '//f%name//'_lanes('//line//tables//')')
+        do k = 1, f%n_var
+            if (f%var(k)%class /= V_TABLE) cycle
+            call b%line('        call c_f_pointer('//f%args(f%var(k)%arg)%name//'%'// &
+                f%var(k)%member//', '//variable_text(w, k, .false.)//', [1])')
+        end do
+        call b%line('        call '//f%name//'_lanes('//line//dummies//')')
         call b%line('    end subroutine '//f%name)
         call b%line('')
         ! Compilers load a pointer component element by element, and a plain array in
         ! whole registers.
-        call b%line('    pure subroutine '//f%name//'_lanes('//line//dummies//')')
+        call b%line('    subroutine '//f%name//'_lanes('//line//dummies//')')
         call put_arguments()
         do k = 1, f%n_var
             if (f%var(k)%class /= V_TABLE) cycle
@@ -1193,13 +1201,247 @@ contains
         third_order = ORDER(m)
     end function third_order
 
+    ! ----------------------------------------------------------------------- types --
+
+    !> The derived type NAME of a program as an interoperable Fortran type, whose tables
+    !> are addresses.
+    subroutine emit_type_fortran(p, name, source, ok)
+        type(program_t), intent(in) :: p
+        character(*), intent(in) :: name
+        character(:), allocatable, intent(out) :: source
+        logical, intent(out) :: ok
+
+        call emit_type(p, name, .false., .true., source, ok)
+    end subroutine emit_type_fortran
+
+    !> The same as NAME_lanes with one value per lane in every member.
+    subroutine emit_type_lanes(p, name, source, ok)
+        type(program_t), intent(in) :: p
+        character(*), intent(in) :: name
+        character(:), allocatable, intent(out) :: source
+        logical, intent(out) :: ok
+
+        call emit_type(p, name, .true., .true., source, ok)
+    end subroutine emit_type_lanes
+
+    !> The same as a structure for a device and its C++ host, with the layout of
+    !> emit_type_fortran.
+    subroutine emit_type_device(p, name, source, ok)
+        type(program_t), intent(in) :: p
+        character(*), intent(in) :: name
+        character(:), allocatable, intent(out) :: source
+        logical, intent(out) :: ok
+
+        call emit_type(p, name, .false., .false., source, ok)
+    end subroutine emit_type_device
+
+    !> ok is false without the type or with a bound that is no number.
+    subroutine emit_type(p, name, lanes, fortran_text, source, ok)
+        type(program_t), intent(in) :: p
+        character(*), intent(in) :: name
+        logical, intent(in) :: lanes, fortran_text
+        character(:), allocatable, intent(out) :: source
+        logical, intent(out) :: ok
+        type(buffer_t) :: b
+        character(:), allocatable :: type_name, shape
+        integer :: t, k, node, count
+
+        source = ''
+        ok = .false.
+        do t = 1, size(p%types)
+            if (p%types(t)%name == name) exit
+        end do
+        if (t > size(p%types)) return
+        if (.not. fortran_text) then
+            call b%line('struct '//name//' {')
+        else if (lanes) then
+            call b%line('    type :: '//name//'_lanes')
+        else
+            call b%line('    type, bind(c) :: '//name)
+        end if
+        do k = 1, size(p%types(t)%members)
+            associate (m => p%types(t)%members(k))
+                type_name = member_type(m, fortran_text)
+                if (len(type_name) == 0) return
+                if (m%table) then
+                    if (fortran_text) then
+                        call b%line('        type(c_ptr) :: '//m%name)
+                    else
+                        call b%line('  FG_TABLE const '//type_name//' *'//m%name//';')
+                    end if
+                    cycle
+                end if
+                shape = ''
+                count = 1
+                node = m%shape
+                do while (node > 0)
+                    if (p%nodes(node)%what /= N_INT) return
+                    count = count*int(p%nodes(node)%ival)
+                    shape = shape//', '//number(int(p%nodes(node)%ival))
+                    node = p%nodes(node)%next
+                end do
+                if (fortran_text) then
+                    if (lanes) shape = ', lanes'//shape
+                    if (len(shape) > 0) shape = '('//shape(3:)//')'
+                    call b%line('        '//type_name//' :: '//m%name//shape)
+                else
+                    if (len(shape) > 0) shape = '['//number(count)//']'
+                    call b%line('  '//type_name//' '//m%name//shape//';')
+                end if
+            end associate
+        end do
+        if (.not. fortran_text) then
+            call b%line('};')
+        else
+            call b%line('    end type '//name//trim(merge('_lanes', '      ', lanes)))
+        end if
+        source = b%str()
+        ok = .true.
+    end subroutine emit_type
+
+    !> Type of a member, empty if it has no counterpart on all sides.
+    pure function member_type(m, fortran_text) result(text)
+        type(decl_t), intent(in) :: m
+        logical, intent(in) :: fortran_text
+        character(:), allocatable :: text
+        integer :: ty
+
+        text = ''
+        select case (m%base//' '//m%kind)
+        case ('real sp'); ty = TY_SP
+        case ('real dp'); ty = TY_DP
+        case ('integer '); ty = TY_I4
+        case ('integer i8'); ty = TY_I8
+        case default; return
+        end select
+        select case (ty)
+        case (TY_SP); text = trim(merge('real(sp)', 'float   ', fortran_text))
+        case (TY_DP); text = trim(merge('real(dp) ', 'fg_double', fortran_text))
+        case (TY_I4); text = trim(merge('integer(int32)', 'int           ', fortran_text))
+        case (TY_I8); text = trim(merge('integer(i8)', 'FG_LONG    ', fortran_text))
+        end select
+    end function member_type
+
+    !> The macros and functions that the device sources use, for CUDA, Metal and the C++
+    !> compiler of the host, which only needs the types.
+    function emit_device_prelude() result(source)
+        character(:), allocatable :: source
+        type(buffer_t) :: b
+        integer :: i
+        character(100), parameter :: TEXT(*) = [character(100) :: &
+            '#ifndef FG_DEVICE', &
+            '#ifdef __METAL_VERSION__', &
+            '// Metal has no double. A pair of floats of its size takes its place, with 48 bits of', &
+            '// precision. It needs exact arithmetic without the reordering of fast math.', &
+            'struct alignas(8) fg_double {', &
+            '  float h, l;', &
+            '  fg_double() = default;', &
+            '  constexpr fg_double(float a) : h(a), l(0.0f) {}', &
+            '  constexpr fg_double(float a, float b) : h(a), l(b) {}', &
+            '  fg_double(int a) : h(a), l(a - (int)h) {}', &
+            '  fg_double(long a) : h(a), l(a - (long)h) {}', &
+            '  explicit operator float() const { return h; }', &
+            '  // Towards zero, for whole numbers and for the numbers of grid cells.', &
+            '  explicit operator int() const {', &
+            '    return (int)h - (metal::trunc(h) == h && h * l < 0.0f);', &
+            '  }', &
+            '  explicit operator long() const { return (long)h + (long)l; }', &
+            '};', &
+            '#define FG_DEVICE inline __attribute__((always_inline))', &
+            '#define FG_OUTLINE __attribute__((noinline))', &
+            '#define FG_LOCAL thread', &
+            '#define FG_TABLE device', &
+            '#define FG_UNROLL _Pragma("unroll")', &
+            '#define FG_LONG long', &
+            '#define FG_ULONG ulong', &
+            '#define FG_DP(value, high, low) fg_double(high, low)', &
+            'using namespace metal;', &
+            'FG_DEVICE int fg_bits(float a) { return as_type<int>(a); }', &
+            'FG_DEVICE float fg_from_bits(int a) { return as_type<float>(a); }', &
+            'FG_DEVICE fg_double fg_quick_sum(float a, float b) {', &
+            '  const float s = a + b;', &
+            '  return fg_double(s, b - (s - a));', &
+            '}', &
+            'FG_DEVICE fg_double fg_sum(float a, float b) {', &
+            '  const float s = a + b, v = s - a;', &
+            '  return fg_double(s, (a - (s - v)) + (b - v));', &
+            '}', &
+            'FG_DEVICE fg_double operator-(fg_double a) { return fg_double(-a.h, -a.l); }', &
+            'FG_DEVICE fg_double operator+(fg_double a, fg_double b) {', &
+            '  const fg_double s = fg_sum(a.h, b.h), t = fg_sum(a.l, b.l);', &
+            '  const fg_double u = fg_quick_sum(s.h, s.l + t.h);', &
+            '  return fg_quick_sum(u.h, u.l + t.l);', &
+            '}', &
+            'FG_DEVICE fg_double operator-(fg_double a, fg_double b) { return a + (-b); }', &
+            'FG_DEVICE fg_double operator*(fg_double a, fg_double b) {', &
+            '  const float p = a.h * b.h;', &
+            '  return fg_quick_sum(p, fma(a.h, b.h, -p) + (a.h * b.l + a.l * b.h));', &
+            '}', &
+            'FG_DEVICE fg_double operator/(fg_double a, fg_double b) {', &
+            '  const float q = a.h / b.h;', &
+            '  const fg_double r = a - b * fg_double(q);', &
+            '  return fg_quick_sum(q, r.h / b.h);', &
+            '}', &
+            'FG_DEVICE bool operator<(fg_double a, fg_double b) {', &
+            '  return a.h < b.h || (a.h == b.h && a.l < b.l);', &
+            '}', &
+            'FG_DEVICE bool operator<=(fg_double a, fg_double b) {', &
+            '  return a.h < b.h || (a.h == b.h && a.l <= b.l);', &
+            '}', &
+            'FG_DEVICE bool operator>(fg_double a, fg_double b) { return b < a; }', &
+            'FG_DEVICE bool operator>=(fg_double a, fg_double b) { return b <= a; }', &
+            'FG_DEVICE fg_double fmin(fg_double a, fg_double b) { return a < b ? a : b; }', &
+            'FG_DEVICE fg_double fmax(fg_double a, fg_double b) { return a > b ? a : b; }', &
+            'FG_DEVICE fg_double fabs(fg_double a) { return a.h < 0.0f ? -a : a; }', &
+            'FG_DEVICE fg_double floor(fg_double a) {', &
+            '  const float f = floor(a.h);', &
+            '  return f == a.h ? fg_quick_sum(f, floor(a.l)) : fg_double(f);', &
+            '}', &
+            'FG_DEVICE fg_double trunc(fg_double a) { return a.h < 0.0f ? -floor(-a) : floor(a); }', &
+            'FG_DEVICE fg_double sqrt(fg_double a) {', &
+            '  if (!(a.h > 0.0f)) return fg_double(sqrt(a.h));', &
+            '  const float root = sqrt(a.h);', &
+            '  const fg_double rest = a - fg_double(root) * fg_double(root);', &
+            '  return fg_quick_sum(root, rest.h / (2.0f * root));', &
+            '}', &
+            '#else', &
+            '#include <stdint.h>', &
+            '#define FG_LOCAL', &
+            '#define FG_TABLE', &
+            '#define FG_LONG int64_t', &
+            '#define FG_ULONG uint64_t', &
+            '#define FG_DP(value, high, low) (value)', &
+            'typedef double fg_double;', &
+            '#ifdef __CUDACC__', &
+            '#define FG_DEVICE __device__ __forceinline__', &
+            '#define FG_OUTLINE __device__ __noinline__', &
+            '#define FG_UNROLL _Pragma("unroll")', &
+            '#define fg_bits __float_as_int', &
+            '#define fg_from_bits __int_as_float', &
+            '#else', &
+            '#define FG_DEVICE static inline', &
+            '#endif', &
+            '#endif', &
+            '#if defined(__METAL_VERSION__) || defined(__CUDACC__)', &
+            'template <int n>', &
+            'FG_DEVICE void fg_load(FG_TABLE const float *p, FG_LOCAL float (&c)[n]) {', &
+            '  FG_UNROLL for (int i = 0; i < n; ++i) c[i] = p[i];', &
+            '}', &
+            '#endif', &
+            '#endif']
+
+        do i = 1, size(TEXT)
+            call b%line(trim(TEXT(i)))
+        end do
+        source = b%str()
+    end function emit_device_prelude
+
     ! ------------------------------------------------------------- thread of a device --
 
-    !> `FG_DEVICE void NAME(arguments)` for one point. The including file defines the
-    !> types of the arguments and, with fortgen_device_prelude, the macros.
-    subroutine emit_program_device(f, dialect, source)
+    !> `FG_DEVICE void NAME(arguments)` for one point, after the text of
+    !> emit_device_prelude and the types of emit_type_device.
+    subroutine emit_program_device(f, source)
         type(flat_t), intent(in) :: f
-        integer, intent(in) :: dialect
         character(:), allocatable, intent(out) :: source
         type(writer_t) :: w
         type(buffer_t) :: b, text
@@ -1207,7 +1449,7 @@ contains
         integer :: k, ty, count
 
         w%f = f
-        w%dialect = dialect
+        w%dialect = DEVICE
         w%indent = 1
         allocate (w%segments(0), w%segment_of(f%n_var), w%home(0))
         w%segment_of = 0
