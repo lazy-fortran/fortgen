@@ -174,7 +174,7 @@ contains
         !! Position at or before `hi` that a continuation may follow: the one inside the
         !! fewest parentheses in the second half of the line, and the last of these.
         !!
-        !! Whitespace and commas qualify, and an opening parenthesis if there is
+        !! Whitespace and commas qualify, and an opening parenthesis if that half has
         !! nothing else.
         !! In particular, `procedure_name(first_argument` may be longer than a
         !! line even though both identifiers satisfy Fortran's length limit.
@@ -220,7 +220,7 @@ contains
             end if
             i = i + 1
         end do
-        if (cut < lo) cut = open
+        if (best == huge(best)) cut = max(cut, open)
 
     contains
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+- Kernel programs: procedures with branches, loops and table reads in a subset of
+  Fortran, written for vector lanes, CUDA and Metal from one source.
+- Lines of generated source break outside of parentheses where possible.
+
 ## 0.2.0 (2026-11-14)
 - Shared scalar and exact-expression intermediate representations.
 - Fortran, CUDA and Python emission, target and precision descriptors,

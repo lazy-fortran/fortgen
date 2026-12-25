@@ -29,8 +29,8 @@ pure subroutine temporary_name_kernel_large(x, y, value)
 
     ttttttttttttttttttttttttttttttttttttttttttx_p_y = x + y
     ttttttttttttttttttttttttttttttttttttttttttx_y = x * y
-    ttttttttttttttttttttttttttttttttttttttttttx_sq_p_y_sq_p_two_x_y = (x * x) + (y * &
-        y) + (ttttttttttttttttttttttttttttttttttttttttttx_y * 2.0_real64)
+    ttttttttttttttttttttttttttttttttttttttttttx_sq_p_y_sq_p_two_x_y = (x * x) + &
+        (y * y) + (ttttttttttttttttttttttttttttttttttttttttttx_y * 2.0_real64)
     ttttttttttttttttttttttttttttttttttttttttttvalue_total = &
         ttttttttttttttttttttttttttttttttttttttttttx_sq_p_y_sq_p_two_x_y + &
         ttttttttttttttttttttttttttttttttttttttttttx_p_y

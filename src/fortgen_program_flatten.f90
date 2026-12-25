@@ -3,7 +3,8 @@ module fortgen_program_flatten
     !! procedure: loops over constant ranges without EXIT are unrolled, arrays and derived
     !! types split into scalars, and branches on constants decided. A call is inlined,
     !! unless it repeats a long one with the same constants. Then the procedure becomes a
-    !! part of its own that both call.
+    !! part of its own that both call. A formula, which only computes results from
+    !! scalars, becomes a leaf that is shared already if it is short.
     use, intrinsic :: iso_fortran_env, only: int64, real64
     use fortgen_string, only: str_t, str, chars
     use fortgen_program_parse
@@ -27,8 +28,11 @@ module fortgen_program_flatten
     end type instance_t
 
     integer, parameter :: MAX_RANK = 3
-    !> Statements from which a repeated procedure becomes a part.
-    integer, parameter :: LONG_PROCEDURE = 100
+    !> Statements from which a repeated procedure becomes a part, and a repeated formula
+    !> a leaf.
+    integer, parameter :: LONG_PROCEDURE = 100, LONG_LEAF = 12
+    !> The key of a leaf starts with this, that of a part with the name of a procedure.
+    character, parameter :: LEAF = '='
 
     !> A name in scope. elem holds one expression per element, a variable if the name can
     !> be assigned. A derived type has members instead.
@@ -87,6 +91,8 @@ contains
         logical, intent(out) :: ok
         character(:), allocatable, intent(out) :: message
         type(state_t) :: blank, s
+        integer, allocatable :: long(:)
+        integer :: k
 
         call start(blank, p, instance)
         allocate (blank%key(0), blank%part_key(0), blank%calls(0), blank%length(0))
@@ -94,8 +100,10 @@ contains
         s = blank
         call flatten_instance(s)
         do while (s%ok)
-            blank%key = pack(s%key, s%calls > 1 .and. s%length >= LONG_PROCEDURE)
-            blank%length = pack(s%length, s%calls > 1 .and. s%length >= LONG_PROCEDURE)
+            long = [(merge(LONG_LEAF, LONG_PROCEDURE, index(chars(s%key(k)), LEAF) == 1), &
+                k=1, size(s%key))]
+            blank%key = pack(s%key, s%calls > 1 .and. s%length >= long)
+            blank%length = pack(s%length, s%calls > 1 .and. s%length >= long)
             blank%calls = 0*blank%length
             blank%counting = .false.
             s = blank
@@ -131,8 +139,12 @@ contains
         type(flat_t) :: f
         integer :: k
 
-        allocate (f%call(0), f%spline(0), f%args(0))
+        allocate (f%call(0), f%spline(0), f%args(0), f%array(0))
         f%name = name
+        allocate (f%source(size(s%p%procedures)))
+        do k = 1, size(f%source)
+            f%source(k) = str(s%p%procedures(k)%name)
+        end do
         f%out_of_line = s%instance%out_of_line
         s%f = f
         s%here = new_block(s%f, 0, .false.)
@@ -162,6 +174,7 @@ contains
                 do arg = 1, size(q%args)
                     if (s%ok) call declare_argument(s, scope, q, chars(q%args(arg)))
                 end do
+                s%f%origin = proc
                 call declare_locals(s, scope, q)
                 call run(s, scope, q%body)
             end associate
@@ -815,14 +828,19 @@ contains
     end function power
 
     !> The expression, or a new variable with its value if it would be computed twice.
-    integer function held(s, e) result(id)
+    integer function held(s, e, name) result(id)
         type(state_t), intent(inout) :: s
         integer, intent(in) :: e
+        character(*), intent(in), optional :: name
         integer :: var, unused
 
         id = e
         if (is_constant(s%f, e) .or. s%f%expr(e)%op == OP_VAR) return
-        var = new_var(s%f, 'held', s%f%expr(e)%ty, V_LOCAL)
+        if (present(name)) then
+            var = new_var(s%f, name, s%f%expr(e)%ty, V_LOCAL)
+        else
+            var = new_var(s%f, 'held', s%f%expr(e)%ty, V_LOCAL)
+        end if
         unused = new_stmt(s%f, s%here, S_SET, var=var, e=e)
         id = var_expr(s%f, var)
     end function held
@@ -1063,7 +1081,8 @@ contains
             call fail(s, node, 'unknown subroutine "'//s%p%nodes(node)%name//'"')
             return
         end if
-        allocate (c%whole(0), c%scalar(0), c%written(0))
+        allocate (c%whole(0), c%scalar(0), c%read(0), c%written(0), &
+                c%kept(0))
         c%name = external_name(s, s%p%nodes(node)%name)
         kid = s%p%nodes(node)%a
         position = 0
@@ -1098,7 +1117,9 @@ contains
                 chars(s%p%procedures(proc)%args(position)))
             c%whole = [c%whole, whole]
             c%scalar = [c%scalar, var]
+            c%read = [c%read, s%p%procedures(proc)%decls(d)%intent /= 'out']
             c%written = [c%written, s%p%procedures(proc)%decls(d)%intent /= 'in']
+            c%kept = c%read
         end do
         s%f%call = [s%f%call, c]
         unused = new_stmt(s%f, s%here, S_CALL, var=size(s%f%call))
@@ -1251,9 +1272,10 @@ contains
         type(entity_t) :: actual, dummy
         type(procedure_t) :: q
         type(value_t) :: v
-        integer :: kid, k, d, position, index, source, i, start
+        integer :: kid, k, d, position, index, source, i, start, from, outer
         logical :: by_reference
         type(binding_t) :: bound
+        character(:), allocatable :: key
 
         q = s%p%procedures(proc)
         inner%depth = scope%depth + 1
@@ -1324,7 +1346,7 @@ contains
                 end if
                 dummy%elem = v%elem
                 do i = 1, size(dummy%elem)
-                    dummy%elem(i) = held(s, dummy%elem(i))
+                    dummy%elem(i) = held(s, dummy%elem(i), dummy%name)
                 end do
             end if
             if (size(dummy%elem) /= product(dummy%extent)) then
@@ -1343,22 +1365,43 @@ contains
                 return
             end if
         end do
+        outer = s%f%origin
+        s%f%origin = proc
         if (.not. q%function) then
+            key = leaf_key(s, inner, q)
+            if (len(key) > 0 .and. s%counting) then
+                start = s%f%n_stmt
+                from = s%f%n_expr
+                call declare_locals(s, inner, q)
+                call run(s, inner, q%body)
+                if (is_formula(s%f, start, from)) call count_call(s, key, &
+                    s%f%n_stmt - start)
+                s%f%origin = outer
+                return
+            end if
+            if (len(key) > 0 .and. repeated(s, key)) then
+                call call_leaf(s, inner, q, key)
+                s%f%origin = outer
+                return
+            end if
             call bind_variables(s, inner, q, bound)
             if (bound%possible .and. s%counting) then
                 start = s%f%n_stmt
                 call declare_locals(s, inner, q)
                 call run(s, inner, q%body)
                 call count_call(s, bound%key, s%f%n_stmt - start)
+                s%f%origin = outer
                 return
             end if
             if (bound%possible .and. repeated(s, bound%key)) then
                 call call_part(s, inner, q, bound)
+                s%f%origin = outer
                 return
             end if
         end if
         call declare_locals(s, inner, q)
         call run(s, inner, q%body)
+        s%f%origin = outer
         if (.not. s%ok .or. .not. q%function) return
         result = inner%names(lookup(inner, q%result))
     end subroutine inline
@@ -1494,6 +1537,211 @@ contains
         end do
     end function repeated
 
+    !> What tells one leaf from another, or nothing if the procedure q cannot be one here:
+    !> it takes scalars and only sets its results.
+    function leaf_key(s, inner, q) result(key)
+        type(state_t), intent(in) :: s
+        type(scope_t), intent(in) :: inner
+        type(procedure_t), intent(in) :: q
+        character(:), allocatable :: key
+        character(:), allocatable :: intent
+        type(entity_t) :: e
+        integer :: k, results
+
+        key = ''
+        results = 0
+        do k = 1, size(q%args)
+            e = inner%names(lookup(inner, chars(q%args(k))))
+            intent = q%decls(declaration(q, chars(q%args(k))))%intent
+            if (allocated(e%member) .or. e%table) exit
+            if (intent == 'out') then
+                results = results + 1
+            else
+                if (intent /= 'in' .or. e%rank > 0) exit
+                if (s%f%expr(e%elem(1))%op /= OP_VAR) exit
+            end if
+            key = key//chars(str(e%ty))
+        end do
+        key = LEAF//q%name//key
+        if (results == 0 .or. k <= size(q%args)) key = ''
+    end function leaf_key
+
+    !> Whether the statements and expressions behind `start` and `from` only compute.
+    pure logical function is_formula(f, start, from)
+        type(flat_t), intent(in) :: f
+        integer, intent(in) :: start, from
+
+        is_formula = all(f%stmt(start + 1:f%n_stmt)%what == S_SET) .and. &
+            all(f%expr(from + 1:f%n_expr)%op /= OP_LOAD)
+    end function is_formula
+
+    !> Call the leaf for the procedure q. Its results go to arrays of their own first, so
+    !> that nothing else is in them for the lanes that do not take part.
+    recursive subroutine call_leaf(s, inner, q, key)
+        type(state_t), intent(inout) :: s
+        type(scope_t), intent(in) :: inner
+        type(procedure_t), intent(in) :: q
+        character(*), intent(in) :: key
+        type(call_t) :: c
+        type(array_t) :: a
+        integer :: k, j, var, unused, call_id
+
+        call count_call(s, key, 0)
+        do k = 1, size(s%part_key)
+            if (chars(s%part_key(k)) == key) exit
+        end do
+        if (k > size(s%part_key)) call write_leaf(s, inner, q, key)
+        if (.not. s%ok) return
+        c%name = s%parts(k)%name
+        c%leaf = .true.
+        allocate (c%whole(0), c%scalar(0), c%read(0), c%written(0), &
+                c%kept(0))
+        do k = 1, size(q%args)
+            associate (e => inner%names(lookup(inner, chars(q%args(k)))))
+                if (q%decls(declaration(q, chars(q%args(k))))%intent == 'in') then
+                    var = s%f%expr(e%elem(1))%var
+                    if (shared_by_lanes(s%f, var)) then
+                        var = new_var(s%f, 'copy', e%ty, V_LOCAL)
+                        unused = new_stmt(s%f, s%here, S_SET, var=var, e=e%elem(1))
+                    end if
+                    c%scalar = [c%scalar, var]
+                    c%written = [c%written, .false.]
+                    cycle
+                end if
+                if (e%rank > 0) then
+                    a%name = section_name(s%f, e)
+                    a%length = size(e%elem)
+                    a%ty = e%ty
+                    s%f%array = [s%f%array, a]
+                end if
+                do j = 1, size(e%elem)
+                    var = new_var(s%f, 'result', e%ty, V_LOCAL)
+                    s%f%var(var)%element = j
+                    if (e%rank > 0) s%f%var(var)%array = size(s%f%array)
+                    c%scalar = [c%scalar, var]
+                    c%written = [c%written, .true.]
+                end do
+            end associate
+        end do
+        c%whole = 0*c%scalar
+        c%read = .not. c%written
+        c%kept = c%read
+        s%f%call = [s%f%call, c]
+        call_id = size(s%f%call)
+        unused = new_stmt(s%f, s%here, S_CALL, var=call_id)
+        j = 0
+        do k = 1, size(q%args)
+            associate (e => inner%names(lookup(inner, chars(q%args(k)))))
+                do var = 1, size(e%elem)
+                    j = j + 1
+                    if (c%written(j)) unused = new_stmt(s%f, s%here, S_SET, &
+                        var=s%f%expr(e%elem(var))%var, e=var_expr(s%f, c%scalar(j)))
+                end do
+            end associate
+        end do
+    end subroutine call_leaf
+
+    !> A name for the section w(:, 2, 1) of an array that a dummy stands for, as w_2_1.
+    function section_name(f, e) result(name)
+        type(flat_t), intent(in) :: f
+        type(entity_t), intent(in) :: e
+        character(:), allocatable :: name, unique
+        integer :: k, copy
+
+        name = e%name
+        associate (v => f%var(f%expr(e%elem(1))%var))
+            if (v%rank > 0) then
+                name = v%name
+                do k = v%rank, 1, -1
+                    if (index(name, '_', back=.true.) == 0) exit
+                    name = name(:index(name, '_', back=.true.) - 1)
+                end do
+                do k = 2, v%rank
+                    name = name//'_'//chars(str(v%subscript(k)))
+                end do
+            end if
+        end associate
+        unique = name
+        copy = 1
+        do while (taken())
+            copy = copy + 1
+            unique = name//'_'//chars(str(copy))
+        end do
+        name = unique
+
+    contains
+
+        logical function taken()
+            taken = .false.
+            do k = 1, f%n_var
+                if (f%var(k)%name == unique) taken = .true.
+            end do
+            do k = 1, size(f%array)
+                if (f%array(k)%name == unique) taken = .true.
+            end do
+        end function taken
+
+    end function section_name
+
+    !> The procedure q for scalars, named after the kind of its first argument.
+    recursive subroutine write_leaf(s, inner, q, key)
+        type(state_t), intent(inout) :: s
+        type(scope_t), intent(in) :: inner
+        type(procedure_t), intent(in) :: q
+        character(*), intent(in) :: key
+        type(state_t) :: t
+        type(scope_t) :: scope
+        type(entity_t) :: e
+        type(argument_t) :: a
+        character(3), parameter :: KINDS(TY_SP:TY_BOOL) = ['_sp', '_dp', '_i4', '_i8', '_l ']
+        character(:), allocatable :: kind
+        integer :: k
+
+        t%p = s%p
+        t%instance = s%instance
+        t%message = ''
+        t%key = s%key
+        t%calls = s%calls
+        t%length = s%length
+        t%part_key = s%part_key
+        t%parts = s%parts
+        t%counting = .false.
+        e = inner%names(lookup(inner, chars(q%args(1))))
+        kind = trim(KINDS(e%ty))
+        ! The program may have the kind in the name already.
+        if (index(q%name, kind, back=.true.) == max(1, len(q%name) - len(kind) + 1)) kind = ''
+        call start_code(t, q%name//kind)
+        t%f%leaf = .true.
+        t%f%out_of_line = .false.
+        t%f%origin = s%f%origin
+        scope%depth = inner%depth
+        allocate (scope%names(0))
+        do k = 1, size(q%decls)
+            if (q%decls(k)%parameter) call declare_constant(t, scope, q%decls(k))
+        end do
+        do k = 1, size(q%args)
+            e = inner%names(lookup(inner, chars(q%args(k))))
+            a%name = e%name
+            a%type = ''
+            a%ty = e%ty
+            a%written = q%decls(declaration(q, e%name))%intent /= 'in'
+            a%length = merge(size(e%elem), 0, e%rank > 0)
+            a%origin = k
+            t%f%args = [t%f%args, a]
+            call fill_storage(t, e, e%name, '', k)
+            call declare(scope, e)
+        end do
+        call declare_locals(t, scope, q)
+        call run(t, scope, q%body)
+        s%ok = t%ok
+        s%message = t%message
+        if (.not. s%ok) return
+        call remove_unused(t%f)
+        s%calls = t%calls
+        s%parts = [t%parts, t%f]
+        s%part_key = [t%part_key, str(key)]
+    end subroutine write_leaf
+
     !> Call the part for the procedure q, and write it if this is the first call.
     recursive subroutine call_part(s, inner, q, bound)
         type(state_t), intent(inout) :: s
@@ -1515,10 +1763,13 @@ contains
         associate (part => s%parts(k))
             c%name = part%name
             c%masked = .true.
-            allocate (c%whole(0), c%scalar(0), c%written(0))
+            allocate (c%whole(0), c%scalar(0), c%read(0), c%written(0), &
+                c%kept(0))
             n_whole = size(bound%whole)
             do arg = 2, size(part%args)
+                c%read = [c%read, part%args(arg)%read]
                 c%written = [c%written, part%args(arg)%written]
+                c%kept = [c%kept, part%args(arg)%kept]
                 if (part%args(arg)%origin <= n_whole) then
                     c%whole = [c%whole, bound%whole(part%args(arg)%origin)]
                     c%scalar = [c%scalar, 0]
@@ -1575,6 +1826,7 @@ contains
         t%counting = .false.
         call start_code(t, chars(s%instance%name)//'_'//q%name//'_'// &
             chars(str(size(s%parts) + 1)))
+        t%f%origin = s%f%origin
         scope%depth = inner%depth
         allocate (scope%names(0))
 
@@ -1624,6 +1876,7 @@ contains
         if (.not. s%ok) return
         call remove_unused(t%f)
         call drop_arguments(t%f)
+        call find_read(t%f)
         s%calls = t%calls
         s%parts = [t%parts, t%f]
         s%part_key = [t%part_key, str(bound%key)]
@@ -1704,6 +1957,115 @@ contains
         end do
         call move_alloc(args, f%args)
     end subroutine drop_arguments
+
+    !> Which scalar arguments the part f reads on some way before it sets them, and which
+    !> it leaves alone on some way through its body.
+    subroutine find_read(f)
+        type(flat_t), intent(inout) :: f
+        logical :: set(f%n_var), read(f%n_var), leaving(f%n_var)
+        integer :: k
+
+        set = .false.
+        read = .false.
+        leaving = .true.
+        ! All of a part is one branch for the lanes that take part.
+        associate (s => f%stmt(f%block(1)%stmts(1)))
+            if (f%block(1)%n /= 1 .or. s%what /= S_IF) error stop 'find_read: no part'
+            call follow(s%b1, set, leaving)
+        end associate
+        do k = 1, f%n_var
+            associate (v => f%var(k))
+                if (v%class /= V_ARGUMENT .or. v%arg == 0) cycle
+                if (len(f%args(v%arg)%type) > 0) cycle
+                f%args(v%arg)%read = read(k)
+                f%args(v%arg)%kept = .not. set(k)
+            end associate
+        end do
+
+    contains
+
+        !> set has the variables that are set on every way to here, leaving those that are
+        !> set at every exit of the loop around.
+        recursive subroutine follow(b, set, leaving)
+            integer, intent(in) :: b
+            logical, intent(inout) :: set(:), leaving(:)
+            logical :: first(size(set)), second(size(set))
+            integer :: i, j, k, m
+
+            if (b == 0) return
+            do i = 1, f%block(b)%n
+                associate (s => f%stmt(f%block(b)%stmts(i)))
+                    if (s%e > 0) call for_each_var(f, s%e, use_it)
+                    if (s%e2 > 0) call for_each_var(f, s%e2, use_it)
+                    select case (s%what)
+                    case (S_SET)
+                        set(s%var) = .true.
+                    case (S_IF)
+                        first = set
+                        second = set
+                        call follow(s%b1, first, leaving)
+                        call follow(s%b2, second, leaving)
+                        set = first .and. second
+                    case (S_LOOP)
+                        first = set
+                        second = .true.
+                        call follow(s%b1, first, second)
+                        if (s%var == 0) then
+                            set = second
+                        else if (has_turn(s)) then
+                            set = first .and. second
+                        end if
+                    case (S_EXIT)
+                        ! Nothing follows here.
+                        leaving = leaving .and. set
+                        set = .true.
+                        return
+                    case (S_SPLINE)
+                        associate (p => f%spline(s%var))
+                            call use_it(p%corner)
+                            call use_it(p%stride2)
+                            call use_it(p%stride3)
+                            do j = 1, 3
+                                do k = 1, p%orders
+                                    do m = 1, p%n
+                                        call use_it(p%w(m, k, j))
+                                    end do
+                                end do
+                            end do
+                            do k = 1, size(p%sums, 2)
+                                set(p%sums(:, k)) = .true.
+                            end do
+                        end associate
+                    case (S_CALL)
+                        associate (c => f%call(s%var))
+                            do j = 1, size(c%scalar)
+                                if (c%whole(j) == 0 .and. c%read(j)) call use_it(c%scalar(j))
+                            end do
+                            do j = 1, size(c%scalar)
+                                if (c%whole(j) == 0 .and. .not. c%kept(j)) &
+                                    set(c%scalar(j)) = .true.
+                            end do
+                        end associate
+                    end select
+                end associate
+            end do
+        end subroutine follow
+
+        pure logical function has_turn(s)
+            type(stmt_t), intent(in) :: s
+
+            has_turn = .false.
+            if (f%expr(s%e)%op == OP_INT .and. f%expr(s%e2)%op == OP_INT) &
+                has_turn = f%expr(s%e)%ival <= f%expr(s%e2)%ival
+        end function has_turn
+
+        subroutine use_it(var)
+            integer, intent(in) :: var
+
+            read(var) = read(var) .or. .not. set(var)
+        end subroutine use_it
+
+    end subroutine find_read
 
     !> Whether the node names a variable or a constant, not a function or a value.
     recursive logical function is_designator(s, scope, node) result(yes)

@@ -41,6 +41,8 @@ module fortgen_program_emit
         !> Segment of a variable, or -1 for several.
         integer, allocatable :: segment_of(:)
         integer :: indent = 2
+        !> The procedure of the program that the last comment names.
+        integer :: shown = 0
     end type writer_t
 
 contains
@@ -51,6 +53,29 @@ contains
 
         text = chars(str(i))
     end function number
+
+    !> The name of the procedure of the program that the next statements of a block come
+    !> from, if it is not the one shown last and more than two follow. Empty otherwise.
+    function origin_text(f, block, i, shown) result(text)
+        type(flat_t), intent(in) :: f
+        integer, intent(in) :: block, i
+        integer, intent(inout) :: shown
+        character(:), allocatable :: text
+        integer, parameter :: FEW = 2
+        integer :: k
+
+        text = ''
+        associate (list => f%block(block)%stmts(:f%block(block)%n))
+            do k = i, i + FEW
+                if (k > size(list)) return
+                if (f%stmt(list(k))%what /= S_SET) return
+                if (f%stmt(list(k))%origin /= f%stmt(list(i))%origin) return
+            end do
+            if (f%stmt(list(i))%origin == shown) return
+            shown = f%stmt(list(i))%origin
+        end associate
+        if (shown > 0) text = chars(f%source(shown))
+    end function origin_text
 
     ! ----------------------------------------------------------------- expressions --
 
@@ -109,7 +134,7 @@ contains
                 if (fortran_text) then
                     call call_text(trim(merge('iand', 'ior ', x%op == OP_AND)))
                 else
-                    call infix(0, beside(x%a), beside(x%b))
+                    call infix(0, beside(x%op, x%a), beside(x%op, x%b))
                 end if
             case (OP_LT, OP_LE, OP_GT, OP_GE, OP_EQ, OP_NE)
                 if (.not. fortran_text) then
@@ -244,12 +269,12 @@ contains
             if (closed) call b%put(')')
         end subroutine infix
 
-        !> Comparisons need no parentheses beside && and ||.
-        integer function beside(kid)
-            integer, intent(in) :: kid
+        !> Comparisons need no parentheses beside && and ||, nor does the same operator.
+        integer function beside(op, kid)
+            integer, intent(in) :: op, kid
 
-            beside = merge(0, ADDS, w%f%expr(kid)%op >= OP_LT .and. &
-                w%f%expr(kid)%op <= OP_NE)
+            beside = merge(0, ADDS, w%f%expr(kid)%op == op .or. &
+                (w%f%expr(kid)%op >= OP_LT .and. w%f%expr(kid)%op <= OP_NE))
         end function beside
 
         recursive subroutine call_text(name)
@@ -360,7 +385,11 @@ contains
         character(:), allocatable :: text
         real(real32) :: high
 
-        text = shortest_decimal(value, ty == TY_SP)
+        if (ty == TY_SP) then
+            text = single_text(value)
+        else
+            text = shortest_decimal(value, .false.)
+        end if
         if (w%dialect == FORTRAN) then
             text = text//trim(merge('_sp', '_dp', ty == TY_SP))
         else if (ty == TY_SP) then
@@ -368,10 +397,30 @@ contains
         else
             ! The nearest double, and the nearest sum of two floats for Metal.
             high = real(value, real32)
-            text = 'FG_DP('//text//', '//shortest_decimal(real(high, real64), .true.)// &
-                'f, '//shortest_decimal(value - real(high, real64), .true.)//'f)'
+            text = 'FG_DP('//text//', '//single_text(real(high, real64))//'f, '// &
+                single_text(value - real(high, real64))//'f)'
         end if
     end function real_text
+
+    !> The shortest decimal that is read as the single precision number `value`.
+    function single_text(value) result(text)
+        real(real64), intent(in) :: value
+        character(:), allocatable :: text
+        character(24) :: line
+        character(12) :: form
+        real(real64) :: short
+        real(real32) :: back
+        integer :: digits
+
+        do digits = 0, 8
+            write (form, '(a,i0,a)') '(es24.', digits, 'e3)'
+            write (line, form) value
+            read (line, *) back
+            if (back == real(value, real32)) exit
+        end do
+        read (line, *) short
+        text = shortest_decimal(short, .false.)
+    end function single_text
 
     function int_text(w, value, ty) result(text)
         type(writer_t), intent(in) :: w
@@ -471,6 +520,15 @@ contains
 
         associate (v => w%f%var(var))
             lanes = w%dialect == FORTRAN .and. .not. v%uniform .and. in_loop
+            if (v%array > 0) then
+                text = w%f%array(v%array)%name
+                if (w%dialect == FORTRAN) then
+                    text = text//'(lane, '//number(v%element)//')'
+                else
+                    text = text//'['//number(v%element - 1)//']'
+                end if
+                return
+            end if
             if (v%class == V_LOCAL .or. v%class == V_COUNTER) then
                 text = v%name
                 if (lanes .and. w%segment_of(var) < 0) text = text//'(lane)'
@@ -566,10 +624,11 @@ contains
         character(:), allocatable, intent(out) :: source
         type(writer_t) :: w
         type(buffer_t) :: b
-        character(:), allocatable :: line, dummies
+        character(:), allocatable :: line, dummies, name
         integer :: k, s, ty
 
         call optimize_program(f, .true., w%f)
+        w%shown = f%origin
         allocate (w%segments(256), w%segment_of(w%f%n_var + 1024))
         w%segment_of = 0
         call find_tables(w%f)
@@ -585,25 +644,11 @@ contains
             if (.not. is_table(w%f, k)) cycle
             dummies = dummies//', '//variable_text(w, k, .false.)
         end do
-        call b%line('    subroutine '//f%name//'('//line//')')
-        call put_arguments()
-        do k = 1, f%n_var
-            if (.not. is_table(w%f, k)) cycle
-            call b%line('        '//type_text(w, f%var(k)%ty)// &
-                ', pointer, contiguous :: '//variable_text(w, k, .false.)//'(:)')
-        end do
-        call b%line('')
-        do k = 1, f%n_var
-            if (.not. is_table(w%f, k)) cycle
-            call b%line('        call c_f_pointer('//f%args(f%var(k)%arg)%name//'%'// &
-                f%var(k)%member//', '//variable_text(w, k, .false.)//', [1])')
-        end do
-        call b%line('        call '//f%name//'_lanes('//line//dummies//')')
-        call b%line('    end subroutine '//f%name)
-        call b%line('')
+        if (len(dummies) > 0) call put_wrapper()
+        name = f%name//trim(merge('_lanes', '      ', len(dummies) > 0))
         ! Compilers load a pointer component element by element, and a plain array in
         ! whole registers.
-        call b%line('    subroutine '//f%name//'_lanes('//line//dummies//')')
+        call b%line('    subroutine '//name//'('//line//dummies//')')
         call put_arguments()
         do k = 1, f%n_var
             if (.not. is_table(w%f, k)) cycle
@@ -614,6 +659,7 @@ contains
             call put_locals(ty, .true.)
             call put_locals(ty, .false.)
         end do
+        call put_arrays()
         do k = 1, size(w%f%spline)
             call spline_declarations(w%f%spline(k), k, spline_type(w%f, k), b)
         end do
@@ -622,10 +668,59 @@ contains
         do s = 1, w%n
             call put_segment(w, s, b)
         end do
-        call b%line('    end subroutine '//f%name//'_lanes')
+        call b%line('    end subroutine '//name)
         source = wrap_fortran_source(b%str())
 
     contains
+
+        !> The procedure that hands over the tables as plain arrays.
+        subroutine put_wrapper()
+            integer :: i
+
+            call b%line('    subroutine '//f%name//'('//line//')')
+            call put_arguments()
+            do i = 1, f%n_var
+                if (.not. is_table(w%f, i)) cycle
+                call b%line('        '//type_text(w, f%var(i)%ty)// &
+                    ', pointer, contiguous :: '//variable_text(w, i, .false.)//'(:)')
+            end do
+            call b%line('')
+            do i = 1, f%n_var
+                if (.not. is_table(w%f, i)) cycle
+                call b%line('        call c_f_pointer('//f%args(f%var(i)%arg)%name//'%'// &
+                    f%var(i)%member//', '//variable_text(w, i, .false.)//', [1])')
+            end do
+            call b%line('        call '//f%name//'_lanes('//line//dummies//')')
+            call b%line('    end subroutine '//f%name)
+            call b%line('')
+        end subroutine put_wrapper
+
+        !> Arrays that calls set, with the lanes ahead.
+        subroutine put_arrays()
+            character(:), allocatable :: text
+            logical :: used(size(w%f%array)), same(size(w%f%array))
+            integer :: i, j
+
+            do i = 1, size(used)
+                used(i) = any(w%f%var(:w%f%n_var)%array == i .and. &
+                    w%segment_of(:w%f%n_var) /= 0)
+            end do
+            do i = 1, size(used)
+                if (.not. used(i)) cycle
+                associate (a => w%f%array(i))
+                    same = used .and. w%f%array%ty == a%ty .and. w%f%array%length == a%length
+                    text = ''
+                    do j = i, size(used)
+                        if (.not. same(j)) cycle
+                        if (len(text) > 0) text = text//', '
+                        text = text//w%f%array(j)%name
+                    end do
+                    call put_names(b, '        '//type_text(w, a%ty)// &
+                        ', dimension(lanes, '//number(a%length)//') :: ', text)
+                end associate
+                used = used .and. .not. same
+            end do
+        end subroutine put_arrays
 
         !> The local variables of a type, as arrays over the lanes or as scalars.
         subroutine put_locals(ty, array)
@@ -636,22 +731,18 @@ contains
 
             head = '        '//type_text(w, ty)
             if (array) head = head//', dimension(lanes)'
-            head = head//' :: '
             text = ''
             do i = 1, w%f%n_var
                 associate (v => w%f%var(i))
-                    if (v%ty /= ty .or. w%segment_of(i) == 0) cycle
+                    if (v%ty /= ty .or. w%segment_of(i) == 0 .or. v%array > 0) cycle
                     if (v%class /= V_LOCAL .and. v%class /= V_COUNTER) cycle
+                    if (in_one_segment(w, i)) cycle
                     if (array .neqv. (w%segment_of(i) < 0 .and. .not. v%uniform)) cycle
-                    if (len(head) + len(text) + len(v%name) > 76) then
-                        call b%line(head//text)
-                        text = ''
-                    end if
                     if (len(text) > 0) text = text//', '
                     text = text//v%name
                 end associate
             end do
-            if (len(text) > 0) call b%line(head//text)
+            call put_names(b, head//' :: ', text)
         end subroutine put_locals
 
         subroutine put_arguments()
@@ -666,9 +757,13 @@ contains
                     else
                         text = type_text(w, a%ty)
                     end if
-                    text = text//', intent('//trim(merge('inout', 'in   ', &
-                        a%written))//') :: '//a%name
-                    if (len(a%type) == 0 .and. .not. a%uniform) text = text//'(lanes)'
+                    text = text//', intent('//trim(merge(merge('out  ', 'inout', &
+                        f%leaf), 'in   ', a%written))//') :: '//a%name
+                    if (len(a%type) == 0 .and. .not. a%uniform) then
+                        text = text//'(lanes'
+                        if (a%length > 0) text = text//', '//number(a%length)
+                        text = text//')'
+                    end if
                     call b%line('        '//text)
                 end associate
             end do
@@ -700,25 +795,88 @@ contains
         type(writer_t), intent(in) :: w
         integer, intent(in) :: s
         type(buffer_t), intent(inout) :: b
-        character(:), allocatable :: pad, private
-        integer :: k
+        character(:), allocatable :: pad, body, line
+        integer :: first, last, ty
+        logical :: has_locals
 
         call b%put(resolved(w, w%segments(s)%ahead%str(), .false.))
         if (w%segments(s)%body%length == 0) return
         pad = repeat('    ', w%segments(s)%indent)
-        private = ''
-        do k = 1, w%f%n_var
-            if (w%segment_of(k) /= s .or. w%f%var(k)%uniform) cycle
-            if (w%f%var(k)%class /= V_LOCAL) cycle
-            if (len(private) > 0) private = private//', '
-            private = private//w%f%var(k)%name
-        end do
-        if (len(private) > 0) private = ' private('//private//')'
-        call b%line(pad//'!$omp simd simdlen(lanes)'//private)
+        body = resolved(w, w%segments(s)%body%str(), .true.)
+        call b%line(pad//'!$omp simd simdlen(lanes)')
         call b%line(pad//'do lane = 1, lanes')
-        call b%put(resolved(w, w%segments(s)%body%str(), .true.))
+        has_locals = .false.
+        do ty = TY_SP, TY_BOOL
+            line = names_of(ty)
+            if (len(line) == 0) cycle
+            if (.not. has_locals) call b%line(pad//'    block')
+            has_locals = .true.
+            call put_names(b, pad//'        '//type_text(w, ty)//' :: ', line)
+        end do
+        if (.not. has_locals) then
+            call b%put(body)
+        else
+            call b%line('')
+            first = 1
+            do while (first <= len(body))
+                last = first + index(body(first:), new_line('a')) - 1
+                call b%put('    '//body(first:last))
+                first = last + 1
+            end do
+            call b%line(pad//'    end block')
+        end if
         call b%line(pad//'end do')
+
+    contains
+
+        !> The scalars that only this loop has, which one lane does not see of another.
+        function names_of(kind) result(text)
+            integer, intent(in) :: kind
+            character(:), allocatable :: text
+            integer :: k
+
+            text = ''
+            do k = 1, w%f%n_var
+                associate (v => w%f%var(k))
+                    if (v%ty /= kind .or. .not. in_one_segment(w, k)) cycle
+                    if (w%segment_of(k) /= s) cycle
+                    if (len(text) > 0) text = text//', '
+                    text = text//v%name
+                end associate
+            end do
+        end function names_of
+
     end subroutine put_segment
+
+    !> Whether one loop over the lanes has all uses of a scalar.
+    pure logical function in_one_segment(w, var) result(yes)
+        type(writer_t), intent(in) :: w
+        integer, intent(in) :: var
+
+        associate (v => w%f%var(var))
+            yes = v%class == V_LOCAL .and. v%array == 0 .and. .not. v%uniform .and. &
+                w%segment_of(var) > 0
+        end associate
+    end function in_one_segment
+
+    !> Declarations of the comma separated names behind `head`, in lines that end with a
+    !> name.
+    subroutine put_names(b, head, names)
+        type(buffer_t), intent(inout) :: b
+        character(*), intent(in) :: head, names
+        integer, parameter :: WIDTH = 88
+        integer :: first, last
+
+        first = 1
+        do while (len(head) + len(names) - first + 1 > WIDTH)
+            last = first - 1 + index(names(first:first + WIDTH - len(head)), ', ', &
+                back=.true.)
+            if (last < first) last = first - 1 + index(names(first:)//', ', ', ')
+            call b%line(head//names(first:last - 1))
+            first = last + 2
+        end do
+        if (first <= len(names)) call b%line(head//names(first:))
+    end subroutine put_names
 
     subroutine open_segment(w)
         type(writer_t), intent(inout) :: w
@@ -814,11 +972,14 @@ contains
         character(*), intent(in) :: mask, leaving
         type(stmt_t) :: s
         type(buffer_t) :: b
-        character(:), allocatable :: cond, taken, rest, item
+        character(:), allocatable :: cond, taken, rest, item, text
         integer :: i, cut
 
         do i = 1, w%f%block(block_id)%n
             s = w%f%stmt(w%f%block(block_id)%stmts(i))
+            text = origin_text(w%f, block_id, i, w%shown)
+            if (len(text) > 0 .and. .not. w%f%var(max(1, s%var))%uniform) &
+                call lane_line(w, '! '//text)
             call b%reset()
             select case (s%what)
             case (S_SET)
@@ -923,12 +1084,21 @@ contains
                 if (len(mask) == 0) text = ', spread(-1_int32, 1, lanes)'
             end if
             do k = 1, size(c%whole)
+                if (is_later_element(w%f, c, k)) cycle
                 text = text//', '
                 if (c%whole(k) > 0) then
                     text = text//w%f%args(c%whole(k))%name
                     cycle
                 end if
                 associate (v => w%f%var(c%scalar(k)))
+                    if (c%written(k) .and. v%array > 0) then
+                        text = text//w%f%array(v%array)%name
+                        cycle
+                    end if
+                    if (v%array > 0) then
+                        text = text//w%f%array(v%array)%name//'(:, '//number(v%element)//')'
+                        cycle
+                    end if
                     if (v%class /= V_ARGUMENT) then
                         text = text//'#'//number(c%scalar(k))//';'
                         cycle
@@ -946,6 +1116,19 @@ contains
             text = c%name//'('//text(3:)//')'
         end associate
     end function call_text
+
+    !> Whether argument k of a call is part of an array whose first element stands for it.
+    pure logical function is_later_element(f, c, k) result(yes)
+        type(flat_t), intent(in) :: f
+        type(call_t), intent(in) :: c
+        integer, intent(in) :: k
+
+        yes = .false.
+        if (c%whole(k) > 0 .or. .not. c%written(k)) return
+        associate (v => f%var(c%scalar(k)))
+            yes = v%array > 0 .and. v%element > 1
+        end associate
+    end function is_later_element
 
     !> A variable of the lanes in a line outside of the segments.
     function lane_of(w, mask) result(text)
@@ -1054,7 +1237,7 @@ contains
         integer, intent(in) :: id, ty
         type(buffer_t), intent(inout) :: b
         character(:), allocatable :: n, rows, line, kind
-        integer :: i, d
+        integer :: i
 
         n = number(id)
         rows = number(p%n*p%nq)
@@ -1065,14 +1248,6 @@ contains
         call b%line('        '//kind//'line'//n//'(row'//n//', '//number(p%orders)// &
             ', '//number(p%n)//'), plane'//n//'(row'//n//', '//columns(p)//', lanes), across'// &
             n//'(lanes, '//rows//', '//columns(p)//')')
-        line = ''
-        do d = 1, p%orders
-            do i = 1, p%n
-                if (len(line) > 0) line = line//', '
-                line = line//weight_name(id, d, i)
-            end do
-        end do
-        call b%line('        '//kind//line)
         line = ''
         do i = 1, p%n
             if (i > 1) line = line//', '
@@ -1095,13 +1270,6 @@ contains
 
         text = trim(merge('6', '3', p%orders == 3))
     end function columns
-
-    function weight_name(id, d, i) result(text)
-        integer, intent(in) :: id, d, i
-        character(:), allocatable :: text
-
-        text = 'w'//number(id)//'_'//number(d - 1)//number(i)
-    end function weight_name
 
     !> The two angles are contracted for one lane at a time over whole rows of
     !> coefficients, x_1 across the lanes.
@@ -1127,12 +1295,13 @@ contains
                 line = of(p%corner)
             end if
             call scalar_line(w, 'corner'//n//' = '//line)
-            call put_weights(3)
             call scalar_line(w, 'do j'//n//' = 1, '//number(p%n))
             do i = 1, p%n
                 line = '    at'//n//'_'//number(i)//' = corner'//n//' + (j'//n//' - 1)*'// &
                     of(p%stride2)
-                if (i > 1) line = line//' + '//number(i - 1)//'*'//of(p%stride3)
+                if (i > 1) line = line//' + '
+                if (i > 2) line = line//number(i - 1)//'*'
+                if (i > 1) line = line//of(p%stride3)
                 call scalar_line(w, line)
             end do
             call scalar_line(w, '    !$omp simd')
@@ -1141,21 +1310,20 @@ contains
                 line = '        line'//n//'(m'//n//', '//number(d)//', j'//n//') = '
                 do i = 1, p%n
                     if (i > 1) line = line//' + '
-                    line = line//weight_name(id, d, i)//'*'//table//'(at'//n//'_'// &
+                    line = line//of(p%w(i, d, 3))//'*'//table//'(at'//n//'_'// &
                         number(i)//' + m'//n//')'
                 end do
                 call scalar_line(w, line)
             end do
             call scalar_line(w, '    end do')
             call scalar_line(w, 'end do')
-            call put_weights(2)
             call scalar_line(w, '!$omp simd')
             call scalar_line(w, 'do m'//n//' = 1, row'//n)
             do m = 1, merge(6, 3, p%orders == 3)
                 line = '    plane'//n//'(m'//n//', '//number(m)//', lane) = '
                 do i = 1, p%n
                     if (i > 1) line = line//' + '
-                    line = line//weight_name(id, 1 + second_order(m), i)//'*line'//n// &
+                    line = line//of(p%w(i, 1 + second_order(m), 2))//'*line'//n// &
                         '(m'//n//', '//number(1 + third_order(m))//', '//number(i)//')'
                 end do
                 call scalar_line(w, line)
@@ -1204,18 +1372,6 @@ contains
             call note(var)
             text = variable_text(w, var, .true.)
         end function of
-
-        subroutine put_weights(x)
-            integer, intent(in) :: x
-            integer :: order, node
-
-            do order = 1, w%f%spline(id)%orders
-                do node = 1, w%f%spline(id)%n
-                    call scalar_line(w, weight_name(id, order, node)//' = '// &
-                        of(w%f%spline(id)%w(node, order, x)))
-                end do
-            end do
-        end subroutine put_weights
 
     end subroutine lanes_spline
 
@@ -1356,7 +1512,7 @@ contains
     end function member_type
 
     !> The macros and functions that the device sources use, for CUDA, Metal and the C++
-    !> compiler of the host, which only needs the types.
+    !> compiler of the host.
     function emit_device_prelude() result(source)
         character(:), allocatable :: source
         type(buffer_t) :: b
@@ -1452,15 +1608,30 @@ contains
             '#define fg_bits __float_as_int', &
             '#define fg_from_bits __int_as_float', &
             '#else', &
+            '#include <algorithm>', &
+            '#include <cmath>', &
+            '#include <cstring>', &
             '#define FG_DEVICE static inline', &
+            '#define FG_OUTLINE static inline', &
+            '#define FG_UNROLL', &
+            'using std::fabs, std::floor, std::fma, std::fmax, std::fmin, std::max, std::min;', &
+            'using std::sqrt, std::trunc;', &
+            'FG_DEVICE int fg_bits(float a) {', &
+            '  int b;', &
+            '  memcpy(&b, &a, sizeof b);', &
+            '  return b;', &
+            '}', &
+            'FG_DEVICE float fg_from_bits(int a) {', &
+            '  float b;', &
+            '  memcpy(&b, &a, sizeof b);', &
+            '  return b;', &
+            '}', &
             '#endif', &
             '#endif', &
-            '#if defined(__METAL_VERSION__) || defined(__CUDACC__)', &
             'template <int n>', &
             'FG_DEVICE void fg_load(FG_TABLE const float *p, FG_LOCAL float (&c)[n]) {', &
             '  FG_UNROLL for (int i = 0; i < n; ++i) c[i] = p[i];', &
             '}', &
-            '#endif', &
             '#endif']
 
         do i = 1, size(TEXT)
@@ -1482,6 +1653,7 @@ contains
         integer :: k, ty, count
 
         call optimize_program(f, .false., w%f)
+        w%shown = f%origin
         w%dialect = DEVICE
         w%indent = 1
         allocate (w%segments(0), w%segment_of(w%f%n_var))
@@ -1505,7 +1677,7 @@ contains
                 else
                     line = line//type_text(w, a%ty)
                 end if
-                line = line//' &'//a%name
+                line = line//trim(merge(' *', ' &', a%length > 0))//a%name
             end associate
         end do
         call b%line(line//') {')
@@ -1516,14 +1688,15 @@ contains
             do k = 1, w%f%n_var
                 if (w%f%var(k)%class /= V_LOCAL .or. w%f%var(k)%ty /= ty) cycle
                 if (w%segment_of(k) == 0 .or. w%f%var(k)%constant) cycle
-                if (count > 0) line = line//', '
-                count = count + 1
-                line = line//w%f%var(k)%name
-                if (len(line) > 80) then
+                if (w%f%var(k)%array > 0) cycle
+                if (len(line) + len(w%f%var(k)%name) > 70) then
                     call b%line('  '//type_text(w, ty)//' '//line//';')
                     line = ''
                     count = 0
                 end if
+                if (count > 0) line = line//', '
+                count = count + 1
+                line = line//w%f%var(k)%name
             end do
             if (count > 0) call b%line('  '//type_text(w, ty)//' '//line//';')
         end do
@@ -1537,12 +1710,14 @@ contains
         integer, intent(in) :: block_id
         type(buffer_t), intent(inout) :: b
         type(stmt_t) :: s
-        character(:), allocatable :: pad, counter, arguments
+        character(:), allocatable :: pad, counter, arguments, text
         integer :: i, k
 
         pad = repeat('  ', w%indent)
         do i = 1, w%f%block(block_id)%n
             s = w%f%stmt(w%f%block(block_id)%stmts(i))
+            text = origin_text(w%f, block_id, i, w%shown)
+            if (len(text) > 0) call b%line(pad//'// '//text)
             select case (s%what)
             case (S_SET)
                 call b%put(pad)
@@ -1581,6 +1756,10 @@ contains
             case (S_EXIT)
                 call b%line(pad//'break;')
             case (S_CALL)
+                if (w%f%call(s%var)%leaf) then
+                    call device_leaf_call(w, w%f%call(s%var), pad, b)
+                    cycle
+                end if
                 ! A structure whose address leaves the function would stay in memory, so
                 ! the callee works on a copy.
                 call b%line(pad//'{')
@@ -1616,83 +1795,161 @@ contains
         end do
     end subroutine device_block
 
+    !> The arrays for the results are declared at the call, which nothing else sets.
+    subroutine device_leaf_call(w, c, pad, b)
+        type(writer_t), intent(in) :: w
+        type(call_t), intent(in) :: c
+        character(*), intent(in) :: pad
+        type(buffer_t), intent(inout) :: b
+        character(:), allocatable :: arguments
+        integer :: k
+
+        arguments = ''
+        do k = 1, size(c%scalar)
+            if (is_later_element(w%f, c, k)) cycle
+            if (len(arguments) > 0) arguments = arguments//', '
+            associate (v => w%f%var(c%scalar(k)))
+                if (c%written(k) .and. v%array > 0) then
+                    associate (a => w%f%array(v%array))
+                        call b%line(pad//type_text(w, a%ty)//' '//a%name//'['// &
+                            number(a%length)//'];')
+                        arguments = arguments//a%name
+                    end associate
+                else
+                    arguments = arguments//'#'//number(c%scalar(k))//';'
+                end if
+            end associate
+        end do
+        call b%line(pad//c%name//'('//arguments//');')
+    end subroutine device_leaf_call
+
     !> Nested sums that the compiler unrolls, x_1 innermost.
     subroutine device_spline(w, id, b)
         type(writer_t), intent(in) :: w
         integer, intent(in) :: id
         type(buffer_t), intent(inout) :: b
-        character(:), allocatable :: pad, n, nq, line, real, term
+        character(:), allocatable :: pad, inner, n, size_c, line, real, term
+        character(16) :: weight(3, 3)
         logical :: single
         integer :: x, d, i, q, m, planes
 
         pad = repeat('  ', w%indent)
         associate (p => w%f%spline(id))
             n = number(p%n)
-            nq = number(p%nq)
+            size_c = number(p%n*p%nq)
             real = type_text(w, spline_type(w%f, id))
             single = spline_type(w%f, id) == TY_SP
             planes = merge(6, 3, p%orders == 3)
             call b%line(pad//'{')
             do x = 1, 3
-                line = pad//'  const '//real//' w'//number(x)//'['//number(p%orders)//']['//n// &
-                    '] = {'
                 do d = 1, p%orders
-                    if (d > 1) line = line//', '
-                    line = line//'{'
+                    weight(d, x) = column_name(p%w(:, d, x))
+                    if (len_trim(weight(d, x)) > 0) cycle
+                    weight(d, x) = 'w'//number(x)//number(d - 1)
+                    line = pad//'  const '//real//' '//trim(weight(d, x))//'['//n//'] = {'
                     do i = 1, p%n
                         if (i > 1) line = line//', '
                         line = line//'#'//number(p%w(i, d, x))//';'
                     end do
-                    line = line//'}'
+                    call b%line(line//'};')
                 end do
-                call b%line(line//'};')
             end do
-            call b%line(pad//'  '//real//' sum['//nq//']['//number(p%results)//'] = {};')
+            call b%line(pad//'  '//real//' sum'//shape_of(p%results)//' = {};')
             call b%line(pad//'  FG_UNROLL for (int k = 0; k < '//n//'; ++k) {')
-            call b%line(pad//'    '//real//' a['//nq//']['//number(planes)//'] = {};')
+            call b%line(pad//'    '//real//' plane'//shape_of(planes)//' = {};')
             call b%line(pad//'    FG_UNROLL for (int j = 0; j < '//n//'; ++j) {')
-            call b%line(pad//'      float c['//number(p%n*p%nq)//'];')
-            call b%line(pad//'      fg_load<'//number(p%n*p%nq)//'>(#'// &
-                number(p%table)//'; + #'//number(p%corner)//'; + k * #'// &
-                number(p%stride3)//'; + j * #'//number(p%stride2)//';, c);')
-            call b%line(pad//'      FG_UNROLL for (int q = 0; q < '//nq//'; ++q) {')
+            call b%line(pad//'      float c['//size_c//'];')
+            call b%line(pad//'      fg_load<'//size_c//'>(#'//number(p%table)//'; + #'// &
+                number(p%corner)//'; + k * #'//number(p%stride3)//'; + j * #'// &
+                number(p%stride2)//';, c);')
+            inner = pad//'      '
+            if (p%nq > 1) then
+                call b%line(inner//'FG_UNROLL for (int q = 0; q < '//number(p%nq)// &
+                    '; ++q) {')
+                inner = inner//'  '
+            end if
             do d = 1, p%orders
-                line = pad//'        const '//real//' b'//number(d - 1)//' = '
-                term = 'w1['//number(d - 1)//'][0] * c[q]'
-                do i = p%n, 2, -1
-                    term = fused('w1['//number(d - 1)//']['//number(i - 1)//']', 'c['// &
-                        number(i - 1)//' * '//nq//' + q]', term)
+                term = trim(weight(d, 1))//'[0] * '//coefficient(0)
+                do i = 1, p%n - 1
+                    term = fused(trim(weight(d, 1))//'['//number(i)//']', &
+                        coefficient(i), term)
                 end do
-                line = line//term
-                call b%line(line//';')
+                call b%line(inner//'const '//real//' line'//number(d - 1)//' = '//term//';')
             end do
             ! Sums over a plane of x_1 and x_2 with the orders 00 10 01 20 11 02.
             do m = 1, planes
-                call b%line(pad//'        a[q]['//number(m - 1)//'] = '//fused('w2['// &
-                    number(third_order(m))//'][j]', 'b'//number(second_order(m)), &
-                    'a[q]['//number(m - 1)//']')//';')
+                line = 'plane'//at('q', m)
+                call b%line(inner//line//' = '//fused(trim(weight(1 + third_order(m), 2))// &
+                    '[j]', 'line'//number(second_order(m)), line)//';')
             end do
-            call b%line(pad//'      }')
+            if (p%nq > 1) call b%line(pad//'      }')
             call b%line(pad//'    }')
-            call b%line(pad//'    FG_UNROLL for (int q = 0; q < '//nq//'; ++q) {')
+            inner = pad//'    '
+            if (p%nq > 1) then
+                call b%line(inner//'FG_UNROLL for (int q = 0; q < '//number(p%nq)// &
+                    '; ++q) {')
+                inner = inner//'  '
+            end if
             do m = 1, p%results
-                call b%line(pad//'      sum[q]['//number(m - 1)//'] = '//fused('w3['// &
-                    number(phi_order(m))//'][k]', 'a[q]['//number(plane_column(m) - 1)// &
-                    ']', 'sum[q]['//number(m - 1)//']')//';')
+                line = 'sum'//at('q', m)
+                call b%line(inner//line//' = '//fused(trim(weight(1 + phi_order(m), 3))// &
+                    '[k]', 'plane'//at('q', plane_column(m)), line)//';')
             end do
-            call b%line(pad//'    }')
+            if (p%nq > 1) call b%line(pad//'    }')
             call b%line(pad//'  }')
-            do q = 1, p%nq
+            do q = 0, p%nq - 1
                 do m = 1, p%results
-                    if (w%f%var(p%sums(q, m))%reads == 0) cycle
-                    call b%line(pad//'  #'//number(p%sums(q, m))//'; = sum['// &
-                        number(q - 1)//']['//number(m - 1)//'];')
+                    if (w%f%var(p%sums(q + 1, m))%reads == 0) cycle
+                    call b%line(pad//'  #'//number(p%sums(q + 1, m))//'; = sum'// &
+                        at(number(q), m)//';')
                 end do
             end do
             call b%line(pad//'}')
         end associate
 
     contains
+
+        !> The array that holds just these weights, or nothing.
+        function column_name(var) result(text)
+            integer, intent(in) :: var(:)
+            character(:), allocatable :: text
+            integer :: at_1
+
+            text = ''
+            at_1 = w%f%var(var(1))%array
+            if (at_1 == 0) return
+            if (any(w%f%var(var)%array /= at_1)) return
+            if (any(w%f%var(var)%element /= [(i, i=1, size(var))])) return
+            text = w%f%array(at_1)%name
+        end function column_name
+
+        !> Sizes and positions, with the quantity ahead if there are several.
+        function shape_of(columns) result(text)
+            integer, intent(in) :: columns
+            character(:), allocatable :: text
+
+            text = '['//number(columns)//']'
+            if (w%f%spline(id)%nq > 1) text = '['//number(w%f%spline(id)%nq)//']'//text
+        end function shape_of
+
+        function at(quantity, column) result(text)
+            character(*), intent(in) :: quantity
+            integer, intent(in) :: column
+            character(:), allocatable :: text
+
+            text = '['//number(column - 1)//']'
+            if (w%f%spline(id)%nq > 1) text = '['//quantity//']'//text
+        end function at
+
+        !> The coefficient of quantity q at the node of x_1.
+        function coefficient(node) result(text)
+            integer, intent(in) :: node
+            character(:), allocatable :: text
+
+            text = 'c['//number(node*w%f%spline(id)%nq)
+            if (w%f%spline(id)%nq > 1) text = text//' + q'
+            text = text//']'
+        end function coefficient
 
         !> a*b + c, which only single precision has as a function on every device.
         function fused(a, b, c) result(text)

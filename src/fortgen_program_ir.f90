@@ -2,12 +2,12 @@ module fortgen_program_ir
     !! Straight typed code with structured control flow, for one point: scalar variables,
     !! assignments, IF, bounded loops with EXIT and sums of tensor-product B-splines.
     use, intrinsic :: iso_fortran_env, only: int64, real32, real64
-    use fortgen_string, only: str, chars
+    use fortgen_string, only: str_t, str, chars
     implicit none
     private
 
     public :: expr_t, var_t, stmt_t, block_t, spline_t, argument_t, &
-        call_t, flat_t
+        call_t, array_t, flat_t
     public :: new_expr, new_var, new_stmt, new_block, real_literal, int_literal, &
         bool_literal, binary, unary, select_expr, cast_expr, load_expr, var_expr, &
         is_constant, is_real, count_uses, remove_unused, block_weight, expr_weight, &
@@ -36,20 +36,23 @@ module fortgen_program_ir
 
     !> A scalar. That of an argument is element `element` of `member`, or the argument
     !> itself if `member` is empty. A constant is set once, ahead of its uses and in a
-    !> block that holds them. Then it can be declared there.
+    !> block that holds them. Then it can be declared there. With `array` it is element
+    !> `element` of that array in the list of arrays.
     type :: var_t
         character(:), allocatable :: name, member
         integer :: ty = TY_NONE, class = V_LOCAL, arg = 0, element = 0
         integer :: subscript(3) = 0
-        integer :: rank = 0, sets = 0, reads = 0
+        integer :: rank = 0, sets = 0, reads = 0, array = 0
         logical :: uniform = .false., constant = .false.
     end type var_t
 
     !> S_SET var = e. S_IF e then block b1 else b2. S_LOOP var = e, e2 over b1, or without
     !> a counter. S_SPLINE and S_CALL number `var` in the list of splines or calls. After a
-    !> free S_SET nobody reads what the lanes that skip it had in the variable.
+    !> free S_SET nobody reads what the lanes that skip it had in the variable. `origin`
+    !> is the procedure of the program that a value comes from.
     type :: stmt_t
         integer :: what = 0, var = 0, e = 0, e2 = 0, b1 = 0, b2 = 0
+        integer :: origin = 0
         logical :: free = .false.
     end type stmt_t
 
@@ -71,26 +74,43 @@ module fortgen_program_ir
 
     !> A call of another instance. An argument is the argument whole(k) of this one, or
     !> the variable scalar(k), which the callee sets if written(k). Ahead of them goes the
-    !> mask of the lanes that take part if `masked`.
+    !> mask of the lanes that take part if `masked`. A leaf only sets its results, in all
+    !> lanes. phi has their names while the program is optimized.
     type :: call_t
         character(:), allocatable :: name
-        logical :: masked = .false.
-        integer, allocatable :: whole(:), scalar(:)
-        logical, allocatable :: written(:)
+        logical :: masked = .false., leaf = .false.
+        integer, allocatable :: whole(:), scalar(:), phi(:)
+        !> The values that the call finds in the storage of its arguments.
+        integer, allocatable :: reads(:)
+        !> Whether the callee uses the value that a scalar comes with, whether it sets the
+        !> scalar, and whether it leaves it alone on some way.
+        logical, allocatable :: read(:), written(:), kept(:)
     end type call_t
+
+    !> A local array that a call sets.
+    type :: array_t
+        character(:), allocatable :: name
+        integer :: length = 0, ty = TY_NONE
+    end type array_t
 
     type :: argument_t
         character(:), allocatable :: name, type
         integer :: ty = TY_NONE
         logical :: uniform = .false., written = .false.
+        !> For a scalar of a part, see call_t.
+        logical :: read = .true., kept = .true.
         !> For a part, the number of what its caller passes.
         integer :: origin = 0
+        !> Elements of an array, 0 for a scalar.
+        integer :: length = 0
     end type argument_t
 
     type :: flat_t
         character(:), allocatable :: name
-        logical :: out_of_line = .false.
+        !> A leaf computes its results from scalars, without tables, branches and calls.
+        logical :: out_of_line = .false., leaf = .false.
         type(argument_t), allocatable :: args(:)
+        type(array_t), allocatable :: array(:)
         type(expr_t), allocatable :: expr(:)
         type(var_t), allocatable :: var(:)
         type(stmt_t), allocatable :: stmt(:)
@@ -98,6 +118,9 @@ module fortgen_program_ir
         type(spline_t), allocatable :: spline(:)
         type(call_t), allocatable :: call(:)
         integer :: n_expr = 0, n_var = 0, n_stmt = 0, n_block = 0
+        !> Names of the procedures of the program, and the one that is being read.
+        type(str_t), allocatable :: source(:)
+        integer :: origin = 0
         !> Expressions by their content, if equal ones shall be one.
         integer, allocatable :: hash(:)
     end type flat_t
@@ -266,7 +289,7 @@ contains
         end if
         f%n_stmt = f%n_stmt + 1
         id = f%n_stmt
-        f%stmt(id) = stmt_t(what=what)
+        f%stmt(id) = stmt_t(what=what, origin=f%origin)
         if (present(var)) f%stmt(id)%var = var
         if (present(e)) f%stmt(id)%e = e
         if (present(e2)) f%stmt(id)%e2 = e2

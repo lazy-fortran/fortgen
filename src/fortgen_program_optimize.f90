@@ -73,6 +73,8 @@ module fortgen_program_optimize
         !> The value of each variable of the program, and the region that first computed a
         !> node.
         integer, allocatable :: now(:), born(:)
+        !> The procedure of the program that a node comes from.
+        integer, allocatable :: from(:)
         integer :: n_born = 0
         integer, allocatable :: memo(:), stamp(:)
         integer :: time = 0
@@ -104,7 +106,8 @@ contains
         w%f = f
         w%lanes = lanes
         w%n_old = f%n_var
-        allocate (w%region(64), w%name(f%n_var + 1024), w%now(f%n_var), w%born(0), w%loads(0))
+        allocate (w%region(64), w%name(f%n_var + 1024), w%now(f%n_var), w%born(0), &
+            w%loads(0), w%from(0))
         allocate (w%memo(f%n_expr), w%stamp(f%n_expr), w%leaving(0))
         allocate (w%safe_node(0), w%safe_born(0), w%safe_region(0), w%safe_var(0))
         allocate (w%base_node(0), w%base_born(0), w%base_low(0))
@@ -113,6 +116,9 @@ contains
         w%g%name = f%name
         w%g%out_of_line = f%out_of_line
         w%g%args = f%args
+        w%g%array = f%array
+        w%g%source = f%source
+        w%g%leaf = f%leaf
         w%g%var = f%var
         w%g%n_var = f%n_var
         allocate (w%g%expr(4096), w%g%spline(0), w%g%call(0))
@@ -137,6 +143,7 @@ contains
         call place_values(w)
         call write_result(w)
         call share_storage(w)
+        call join_copies(w)
         call free_writes(w)
         call name_variables(w)
         call move_result(w, h)
@@ -272,10 +279,14 @@ contains
             grown(:w%n_born) = w%born(:w%n_born)
             more(:w%n_born) = w%loads(:w%n_born)
             call move_alloc(grown, w%born)
+            allocate (grown(2*w%g%n_expr))
+            grown(:w%n_born) = w%from(:w%n_born)
+            call move_alloc(grown, w%from)
             call move_alloc(more, w%loads)
         end if
         do k = w%n_born + 1, w%g%n_expr
             w%born(k) = r
+            w%from(k) = w%g%origin
             associate (x => w%g%expr(k))
                 w%loads(k) = x%op == OP_LOAD .or. (x%op == OP_DIV .and. &
                     .not. is_real(x%ty))
@@ -354,6 +365,7 @@ contains
         if (b == 0) return
         do i = 1, w%f%block(b)%n
             s = w%f%stmt(w%f%block(b)%stmts(i))
+            w%g%origin = s%origin
             select case (s%what)
             case (S_SET)
                 e = value(w, s%e, r)
@@ -389,7 +401,8 @@ contains
         integer, allocatable :: grown(:)
 
         ! These words name temporaries for which fortgen_mnemonic found nothing to say.
-        if (index(w%f%var(var)%name, 'prod') + index(w%f%var(var)%name, 'total') > 0) return
+        if (index(w%f%var(var)%name, 'prod') + index(w%f%var(var)%name, 'total') + &
+            index(w%f%var(var)%name, 'held') > 0) return
         if (.not. allocated(w%hint)) allocate (w%hint(4096), source=0)
         if (node > size(w%hint)) then
             allocate (grown(2*node), source=0)
@@ -636,7 +649,7 @@ contains
         call read_block(w, s%b1, body, reached)
         w%leaving = w%leaving(:size(w%leaving) - 1)
         do k = 1, size(l%var)
-            call write_early(w, body, l%var(k), head(k), l%phi(k), reached)
+            call write_early(w, body, l%var(k), l%phi(k), reached)
         end do
         do k = 1, size(l%var)
             if (reached) call add_item(w, body, item_t(what=S_WRITE, var=l%var(k), &
@@ -652,9 +665,9 @@ contains
 
     !> If a loop leaves `var` with one value at its end and at the last of its exits, write
     !> the value once, ahead of these.
-    subroutine write_early(w, body, var, head, phi, reached)
+    subroutine write_early(w, body, var, phi, reached)
         type(work_t), intent(inout) :: w
-        integer, intent(in) :: body, var, head, phi
+        integer, intent(in) :: body, var, phi
         logical, intent(in) :: reached
         type(item_t), allocatable :: tail(:)
         integer :: i, node, first, count, id
@@ -679,7 +692,12 @@ contains
             count = count + 1
         end do
         if (count < 2 .or. first == 0 .or. node == 0) return
-        if (name_in(w, node) == head .or. .not. is_valid_in(w, node, body)) return
+        if (.not. is_valid_in(w, node, body)) return
+        id = name_in(w, node)
+        if (id > 0) then
+            ! The variable has this value already.
+            if (w%name(id)%var == var) return
+        end if
         tail = w%region(body)%item(first:w%region(body)%n)
         w%region(body)%n = first - 1
         id = new_name(w, var, body)
@@ -801,13 +819,15 @@ contains
         integer :: k, j
 
         c = w%f%call(id)
+        allocate (c%reads(0))
         do k = 1, size(c%whole)
             if (c%whole(k) > 0) then
                 do j = 1, w%n_old
-                    if (belongs(j)) call through(j)
+                    if (belongs(j)) call through(j, .true.)
                 end do
             else if (c%written(k)) then
-                call through(c%scalar(k))
+                if (c%leaf) cycle
+                call through(c%scalar(k), c%read(k))
                 c%scalar(k) = name_in(w, w%now(c%scalar(k)))
             else
                 c%scalar(k) = w%now(c%scalar(k))
@@ -815,16 +835,32 @@ contains
             end if
         end do
         call mark_born(w, r)
+        if (c%leaf) then
+            c%phi = 0*c%scalar
+            do k = 1, size(c%scalar)
+                if (c%written(k)) c%phi(k) = new_name(w, c%scalar(k), r)
+            end do
+        end if
         w%g%call = [w%g%call, c]
         call add_item(w, r, item_t(what=S_CALL, var=size(w%g%call)))
+        if (c%leaf) then
+            do k = 1, size(c%scalar)
+                if (.not. c%written(k)) cycle
+                call add_item(w, r, item_t(what=S_NAME, var=c%scalar(k), phi=c%phi(k)))
+                w%now(c%scalar(k)) = var_expr(w%g, c%phi(k))
+            end do
+            call mark_born(w, r)
+            return
+        end if
         do k = 1, size(c%whole)
             if (.not. c%written(k)) cycle
             if (c%whole(k) == 0) then
-                call after(w%name(c%scalar(k))%var)
+                ! What the callee leaves alone keeps the value that was there.
+                call after(w%name(c%scalar(k))%var, merge(c%scalar(k), 0, c%kept(k)))
                 cycle
             end if
             do j = 1, w%n_old
-                if (belongs(j)) call after(j)
+                if (belongs(j)) call after(j, 0)
             end do
         end do
         call mark_born(w, r)
@@ -837,27 +873,33 @@ contains
             belongs = w%f%var(var)%class == V_ARGUMENT .and. w%f%var(var)%arg == c%whole(k)
         end function belongs
 
-        !> Have the value in the storage of the variable and use it from there.
-        subroutine through(var)
+        !> Have the value in the storage of the variable and use it from there. The write
+        !> is needed if the callee reads it or if somebody does afterwards.
+        subroutine through(var, read)
             integer, intent(in) :: var
+            logical, intent(in) :: read
             integer :: phi
 
             phi = name_in(w, w%now(var))
             if (phi > 0) then
-                if (w%name(phi)%var == var) return
+                if (w%name(phi)%var /= var) phi = 0
             end if
-            phi = new_name(w, var, r)
-            if (w%now(var) > 0) call add_item(w, r, item_t(what=S_WRITE, var=var, &
-                e=w%now(var)))
-            call add_item(w, r, item_t(what=S_NAME, var=var, phi=phi))
-            w%now(var) = var_expr(w%g, phi)
+            if (phi == 0) then
+                phi = new_name(w, var, r)
+                if (w%now(var) > 0) call add_item(w, r, item_t(what=S_WRITE, var=var, &
+                    e=w%now(var), phi=phi))
+                call add_item(w, r, item_t(what=S_NAME, var=var, phi=phi))
+                w%now(var) = var_expr(w%g, phi)
+            end if
+            if (read) c%reads = [c%reads, w%now(var)]
         end subroutine through
 
-        subroutine after(var)
-            integer, intent(in) :: var
+        subroutine after(var, before)
+            integer, intent(in) :: var, before
             integer :: phi
 
             phi = new_name(w, var, r)
+            w%name(phi)%also = before
             call add_item(w, r, item_t(what=S_NAME, var=var, phi=phi))
             w%now(var) = var_expr(w%g, phi)
         end subroutine after
@@ -907,6 +949,7 @@ contains
                         associate (c => w%g%call(q%var))
                             call need_all(pack(c%scalar, c%whole == 0 .and. .not. &
                                 c%written))
+                            call need_all(c%reads)
                         end associate
                     end if
                     call visit(q%b1)
@@ -960,6 +1003,10 @@ contains
                 do k = 1, p%results
                     yes = yes .or. any(w%name(p%sums(:, k))%needed)
                 end do
+            end associate
+        case (S_CALL)
+            associate (c => w%g%call(q%var))
+                if (c%leaf) yes = any(w%name(pack(c%phi, c%written))%needed)
             end associate
         end select
     end function is_needed
@@ -1298,6 +1345,7 @@ contains
             select case (q%what)
             case (S_WRITE)
                 e = use(w, q%e, r)
+                w%h%origin = w%from(q%e)
                 unused = new_stmt(w%h, r, S_SET, var=q%var, e=e)
             case (S_NAME)
                 unused = new_stmt(w%h, r, S_NAME, var=q%phi)
@@ -1416,6 +1464,7 @@ contains
             w%g%var(var)%constant = .true.
             w%g%var(var)%uniform = w%same(node)
             if (w%hint(node) > 0) w%g%var(var)%name = w%f%var(w%hint(node))%name
+            w%h%origin = w%from(node)
             unused = new_stmt(w%h, w%place(node)%region(best), S_SET, var=var, e=e)
             w%place(node)%var(best) = var
         end if
@@ -1523,7 +1572,7 @@ contains
                 do i = 1, size(c%scalar)
                     if (c%whole(i) > 0) cycle
                     if (c%written(i)) then
-                        c%scalar(i) = w%name(c%scalar(i))%var
+                        if (.not. c%leaf) c%scalar(i) = w%name(c%scalar(i))%var
                     else
                         c%scalar(i) = home(c%scalar(i))
                     end if
@@ -1699,6 +1748,167 @@ contains
         end do
     end subroutine find_written
 
+    !> A value t whose only place is the variable v is computed there: t = e and v = t
+    !> become v = e, if nothing needs v in between or t after v changes.
+    subroutine join_copies(w)
+        type(work_t), intent(inout) :: w
+        integer :: b, i, k, v, t
+
+        do b = 1, w%h%n_block
+            do i = 1, w%h%block(b)%n
+                associate (s => w%h%stmt(w%h%block(b)%stmts(i)))
+                    if (s%what /= S_SET .or. s%var > w%n_old) cycle
+                    if (w%h%expr(s%e)%op /= OP_VAR) cycle
+                    v = s%var
+                    t = w%h%expr(s%e)%var
+                    if (t <= w%n_old) cycle
+                    if (w%g%var(v)%class /= V_LOCAL .or. w%g%var(v)%array > 0) cycle
+                    if (.not. w%g%var(t)%constant .or. w%g%var(t)%uniform) cycle
+                    if (w%g%var(t)%ty /= w%g%var(v)%ty) cycle
+                    if (.not. can_join(w%h, v, t)) cycle
+                    s%what = 0
+                end associate
+                do k = 1, w%h%n_expr
+                    associate (x => w%h%expr(k))
+                        if (x%op == OP_VAR .and. x%var == t) x%var = v
+                    end associate
+                end do
+                do k = 1, w%h%n_stmt
+                    associate (s => w%h%stmt(k))
+                        if (s%what == S_SET .and. s%var == t) s%var = v
+                    end associate
+                end do
+                do k = 1, size(w%h%spline)
+                    associate (p => w%h%spline(k))
+                        if (p%corner == t) p%corner = v
+                        if (p%stride2 == t) p%stride2 = v
+                        if (p%stride3 == t) p%stride3 = v
+                        where (p%w == t) p%w = v
+                    end associate
+                end do
+                do k = 1, size(w%h%call)
+                    where (w%h%call(k)%scalar == t) w%h%call(k)%scalar = v
+                end do
+            end do
+        end do
+    end subroutine join_copies
+
+    !> Whether one storage can hold both v and the value t.
+    logical function can_join(f, v, t) result(ok)
+        type(flat_t), intent(in) :: f
+        integer, intent(in) :: v, t
+        logical :: here(2), leaving(2), marking, reached
+
+        ! The storage has the right content for v, and for t.
+        here = [.true., .false.]
+        leaving = .true.
+        marking = .true.
+        ok = .true.
+        call follow(1, here, leaving, reached)
+
+    contains
+
+        recursive subroutine follow(b, here, leaving, reached)
+            integer, intent(in) :: b
+            logical, intent(inout) :: here(2), leaving(2)
+            logical, intent(out) :: reached
+            logical :: first(2), second(2), left(2), on_1, on_2, outer
+            integer :: i, k
+
+            reached = .true.
+            if (b == 0) return
+            do i = 1, f%block(b)%n
+                if (.not. ok) return
+                associate (s => f%stmt(f%block(b)%stmts(i)))
+                    if (s%what == 0) cycle
+                    if (s%what == S_SET .and. s%var == v) then
+                        if (f%expr(s%e)%op == OP_VAR .and. f%expr(s%e)%var == t) then
+                            if (marking .and. .not. here(2)) ok = .false.
+                            here(1) = .true.
+                            cycle
+                        end if
+                    end if
+                    if (s%e > 0) call read_expr(s%e, here)
+                    if (s%e2 > 0) call read_expr(s%e2, here)
+                    select case (s%what)
+                    case (S_SET)
+                        if (s%var == v) here = [.true., .false.]
+                        if (s%var == t) here = [.false., .true.]
+                    case (S_IF)
+                        first = here
+                        second = here
+                        call follow(s%b1, first, leaving, on_1)
+                        call follow(s%b2, second, leaving, on_2)
+                        if (on_1 .and. on_2) then
+                            here = first .and. second
+                        else if (on_1) then
+                            here = first
+                        else
+                            here = second
+                        end if
+                    case (S_LOOP)
+                        outer = marking
+                        marking = .false.
+                        do
+                            first = here
+                            left = .true.
+                            call follow(s%b1, first, left, on_1)
+                            if (.not. on_1) first = .true.
+                            if (all(here .eqv. (here .and. first))) exit
+                            here = here .and. first
+                        end do
+                        marking = outer
+                        first = here
+                        left = .true.
+                        call follow(s%b1, first, left, on_1)
+                        here = here .and. left
+                    case (S_EXIT)
+                        leaving = leaving .and. here
+                        reached = .false.
+                        return
+                    case (S_SPLINE)
+                        associate (p => f%spline(s%var))
+                            call check_var([p%corner, p%stride2, p%stride3], here)
+                            call check_var(reshape(p%w, [size(p%w)]), here)
+                            if (any(p%sums == v)) here = [.true., .false.]
+                        end associate
+                    case (S_CALL)
+                        associate (c => f%call(s%var))
+                            do k = 1, size(c%scalar)
+                                if (.not. (c%leaf .and. c%written(k))) &
+                                    call check_var(c%scalar(k:k), here)
+                            end do
+                            if (any(c%scalar == v .and. c%written)) here = [.true., .false.]
+                        end associate
+                    end select
+                end associate
+            end do
+        end subroutine follow
+
+        subroutine check_var(var, here)
+            integer, intent(in) :: var(:)
+            logical, intent(in) :: here(2)
+
+            if (.not. marking) return
+            if (any(var == v) .and. .not. here(1)) ok = .false.
+            if (any(var == t) .and. .not. here(2)) ok = .false.
+        end subroutine check_var
+
+        recursive subroutine read_expr(e, here)
+            integer, intent(in) :: e
+            logical, intent(in) :: here(2)
+
+            if (e == 0 .or. .not. marking) return
+            associate (x => f%expr(e))
+                if (x%op == OP_VAR) call check_var([x%var], here)
+                call read_expr(x%a, here)
+                call read_expr(x%b, here)
+                call read_expr(x%c, here)
+            end associate
+        end subroutine read_expr
+
+    end function can_join
+
     ! ----------------------------------------------------------------------- masks --
 
     subroutine free_writes(w)
@@ -1812,7 +2022,7 @@ contains
 
         allocate (used(w%g%n_var), source=.false.)
         call find_used()
-        allocate (known(w%g%n_var + size(w%g%args) + 8))
+        allocate (known(w%g%n_var + size(w%g%args) + size(w%g%array) + 8))
         known(:8) = [character(64) :: 'lane', 'pick', 'any_lane', 'min', 'max', 'abs', &
             'sqrt', 'lanes']
         n = 8
@@ -1820,10 +2030,15 @@ contains
             n = n + 1
             known(n) = w%g%args(k)%name
         end do
+        do k = 1, size(w%g%array)
+            n = n + 1
+            known(n) = w%g%array(k)%name
+        end do
         others = 0
         do k = 1, w%g%n_var
             associate (v => w%g%var(k))
                 if (.not. used(k) .or. v%class == V_ARGUMENT .or. v%class == V_TABLE) cycle
+                if (v%array > 0) cycle
                 base = trim(v%name)
                 if (len(base) > LONG_NAME .and. k > w%n_old) base = ''
                 if (v%class == V_COUNTER) base = 'turn'
@@ -1913,6 +2128,9 @@ contains
             w%h%block(b)%n = n
         end do
         h = w%h
+        h%array = w%g%array
+        h%source = w%g%source
+        h%leaf = w%g%leaf
         h%var = w%g%var
         h%n_var = w%g%n_var
     end subroutine move_result
