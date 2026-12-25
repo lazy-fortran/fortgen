@@ -51,6 +51,20 @@ so their common subset can be tested against each other. FortAD uses the text
 utilities (`fortgen_buffer`, `fortgen_layout`, `fortgen_banner`) and keeps its
 own differentiation IR.
 
+# Kernel programs
+
+[Kernel programs](|url|/page/user/reference/kernel-programs.html) have branches and
+loops and pass through layers of their own:
+
+| Module | Step |
+|---|---|
+| `fortgen_program_parse` | source to nodes |
+| `fortgen_program_flatten` | calls inlined, constant loops unrolled, arrays and derived types split into scalars |
+| `fortgen_program_optimize` | graph of values, each kept once, needed ones placed in the regions that use them |
+| `fortgen_program_emit` | text for lanes or for a device |
+
+`test/program` compares the generated code with the program compiled as Fortran.
+
 # Generated fixtures
 
 The kernels the tests compile are checked in under `test/`, so `fpm test` needs

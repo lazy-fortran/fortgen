@@ -47,6 +47,11 @@ target_sources(fortgen PRIVATE
     src/fortgen_kernel_emit.f90
     src/fortgen_ir_text.f90
     src/fortgen_tile_kernel.f90
+    src/fortgen_program_parse.f90
+    src/fortgen_program_ir.f90
+    src/fortgen_program_flatten.f90
+    src/fortgen_program_optimize.f90
+    src/fortgen_program_emit.f90
 )
 target_include_directories(fortgen PUBLIC
     $<BUILD_INTERFACE:${CMAKE_Fortran_MODULE_DIRECTORY}>
@@ -147,6 +152,37 @@ if(FORTGEN_BUILD_TESTING)
         ${CMAKE_CURRENT_BINARY_DIR}/behavior_kernel.f90)
     target_link_libraries(test_compiled_kernel PRIVATE OpenMP::OpenMP_Fortran)
     add_test(NAME compiled_kernel COMMAND test_compiled_kernel)
+    # The kernel program itself, compiled as Fortran, is the reference for its lanes and
+    # for its device source, which the C++ compiler of the host builds.
+    add_executable(generate_steps test/program/generate_steps.f90)
+    target_link_libraries(generate_steps PRIVATE fortgen)
+    set(steps_dir ${CMAKE_CURRENT_BINARY_DIR}/steps)
+    file(MAKE_DIRECTORY ${steps_dir})
+    set(steps_files ${steps_dir}/steps_types.inc ${steps_dir}/steps_lanes.inc
+        ${steps_dir}/steps_device.h)
+    add_custom_command(
+        OUTPUT ${steps_files}
+        COMMAND generate_steps ${CMAKE_CURRENT_SOURCE_DIR}/test/program/steps.f90
+            ${steps_dir}
+        DEPENDS generate_steps ${CMAKE_CURRENT_SOURCE_DIR}/test/program/steps.f90
+        VERBATIM)
+    # Templates, because other build tools compile every source below test/.
+    configure_file(test/program/test_steps.f90.in ${steps_dir}/test_steps.f90 COPYONLY)
+    configure_file(test/program/steps_host.cpp.in ${steps_dir}/steps_host.cpp COPYONLY)
+    add_executable(test_steps test/program/bspline_reference.f90
+        test/program/steps.f90 ${steps_dir}/test_steps.f90
+        ${steps_dir}/steps_host.cpp ${steps_files})
+    set_source_files_properties(${steps_dir}/test_steps.f90 ${steps_dir}/steps_host.cpp
+        PROPERTIES OBJECT_DEPENDS "${steps_files}")
+    target_include_directories(test_steps PRIVATE ${steps_dir})
+    target_compile_features(test_steps PRIVATE cxx_std_17)
+    set_target_properties(test_steps PROPERTIES LINKER_LANGUAGE Fortran)
+    if(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(test_steps PRIVATE
+            $<$<COMPILE_LANGUAGE:Fortran>:-fcheck=all -fopenmp-simd>
+            -fno-fast-math -ffp-contract=off)
+    endif()
+    add_test(NAME program_steps COMMAND test_steps)
     add_executable(test_tile_kernel test/test_tile_kernel.f90)
     target_link_libraries(test_tile_kernel PRIVATE fortgen)
     add_test(NAME tile_kernel COMMAND test_tile_kernel)
