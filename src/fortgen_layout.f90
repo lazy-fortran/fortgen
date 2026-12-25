@@ -14,7 +14,7 @@ module fortgen_layout
     implicit none
     private
 
-    public :: put_wrapped, indent_of, DEFAULT_LINE_LIMIT, wrap_fortran_source
+    public :: put_wrapped, indent_of, DEFAULT_LINE_LIMIT, wrap_fortran_source, wrap_c_source
     public :: rename_identifiers, indent_fortran_blocks, indent_c_blocks
 
     !! The standard allows 132 columns. Stopping well short leaves room for
@@ -134,19 +134,60 @@ contains
         end do
     end subroutine put_wrapped
 
+    function wrap_c_source(text) result(wrapped)
+        !! Break the long lines of C-like source, except comments and directives.
+        character(*), intent(in) :: text
+        character(:), allocatable :: wrapped, line
+        type(buffer_t) :: out
+        integer :: first, last, body, start, room, cut
+
+        first = 1
+        do while (first <= len(text))
+            last = index(text(first:), new_line("a"))
+            last = merge(len(text) + 1, first + last - 1, last == 0)
+            line = text(first:last - 1)
+            first = last + 1
+            body = max(1, verify(line, " "))
+            if (len(line) <= DEFAULT_LINE_LIMIT) then
+                call out%line(line)
+                cycle
+            end if
+            if (index("#/", line(body:body)) > 0) then
+                call out%line(line)
+                cycle
+            end if
+            start = body
+            room = DEFAULT_LINE_LIMIT - body + 1
+            do while (len(line) - start + 1 > room)
+                cut = break_point(line, start, start + room - 1)
+                if (cut < start) exit
+                call out%line(line(:body - 1)//repeat(" ", merge(0, 4, start == body))// &
+                    trim(line(start:cut)))
+                start = cut + verify(line(cut + 1:), " ")
+            end do
+            call out%line(line(:body - 1)//"    "//line(start:))
+        end do
+        wrapped = out%str()
+    end function wrap_c_source
+
     integer function break_point(line, lo, hi) result(cut)
-        !! Last position at or before `hi` that a continuation may follow.
+        !! Position at or before `hi` that a continuation may follow: the one inside the
+        !! fewest parentheses in the second half of the line, and the last of these.
         !!
-        !! Whitespace and the end of an opening parenthesis or comma qualify.
+        !! Whitespace and commas qualify, and an opening parenthesis if there is
+        !! nothing else.
         !! In particular, `procedure_name(first_argument` may be longer than a
         !! line even though both identifiers satisfy Fortran's length limit.
         !! Never break inside a quoted literal, `**`, a number or an identifier.
         character(len=*), intent(in) :: line
         integer, intent(in) :: lo, hi
-        integer :: i, top
+        integer :: i, top, depth, best, open
         character :: quote, current
 
         cut = lo - 1
+        open = lo - 1
+        depth = 0
+        best = huge(best)
         top = min(hi, len(line))
         quote = " "
         i = lo
@@ -167,13 +208,36 @@ contains
                 case ("'", '"')
                     quote = current
                 case (" ")
-                    if (i > lo) cut = i - 1
-                case ("(", ",")
-                    cut = i
+                    if (i > lo) call consider(i - 1)
+                case (",")
+                    call consider(i)
+                case ("(")
+                    open = i
+                    depth = depth + 1
+                case (")")
+                    depth = depth - 1
                 end select
             end if
             i = i + 1
         end do
+        if (cut < lo) cut = open
+
+    contains
+
+        subroutine consider(at)
+            integer, intent(in) :: at
+            logical :: late
+
+            late = 2*(at - lo) > top - lo
+            if (.not. late) then
+                if (best == huge(best)) cut = at
+                return
+            end if
+            if (depth > best) return
+            best = depth
+            cut = at
+        end subroutine consider
+
     end function break_point
 
     pure function indent_of(levels) result(s)

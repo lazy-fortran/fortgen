@@ -10,8 +10,8 @@ module fortgen_program_ir
         call_t, flat_t
     public :: new_expr, new_var, new_stmt, new_block, real_literal, int_literal, &
         bool_literal, binary, unary, select_expr, cast_expr, load_expr, var_expr, &
-        is_constant, is_real, mark_uniform, remove_unused, block_weight, &
-        for_each_var, operands, type_of_result
+        is_constant, is_real, count_uses, remove_unused, block_weight, expr_weight, &
+        for_each_var, operands, type_of_result, copy_expr, start_hash, shifted_index, equal
 
     integer, parameter, public :: TY_NONE = 0, TY_SP = 1, TY_DP = 2, TY_I4 = 3, &
         TY_I8 = 4, TY_BOOL = 5
@@ -21,12 +21,13 @@ module fortgen_program_ir
         OP_OR = 17, OP_NOT = 18, OP_SELECT = 19, OP_ABS = 20, OP_SQRT = 21, &
         OP_MIN = 22, OP_MAX = 23, OP_FLOOR = 24, OP_CAST = 25, OP_LOAD = 26, &
         OP_IAND = 27, OP_IOR = 28, OP_IEOR = 29, OP_SHIFTL = 30, OP_SHIFTR = 31, &
-        OP_BITS = 32, OP_FROM_BITS = 33, OP_AINT = 34
+        OP_BITS = 32, OP_FROM_BITS = 33, OP_AINT = 34, OP_SAFE = 35
     integer, parameter, public :: V_LOCAL = 1, V_ARGUMENT = 2, V_TABLE = 3, V_COUNTER = 4
     integer, parameter, public :: S_SET = 1, S_IF = 2, S_LOOP = 3, S_EXIT = 4, S_SPLINE = 5, &
         S_CALL = 6
 
-    !> a, b, c are operands, var the variable or the table of a load.
+    !> a, b, c are operands, var the variable or the table of a load. OP_SAFE is the index
+    !> a in the lanes that run the statement and ival in the others.
     type :: expr_t
         integer :: op = 0, ty = TY_NONE, a = 0, b = 0, c = 0, var = 0
         integer(int64) :: ival = 0
@@ -34,19 +35,22 @@ module fortgen_program_ir
     end type expr_t
 
     !> A scalar. That of an argument is element `element` of `member`, or the argument
-    !> itself if `member` is empty.
+    !> itself if `member` is empty. A constant is set once, ahead of its uses and in a
+    !> block that holds them. Then it can be declared there.
     type :: var_t
         character(:), allocatable :: name, member
         integer :: ty = TY_NONE, class = V_LOCAL, arg = 0, element = 0
         integer :: subscript(3) = 0
         integer :: rank = 0, sets = 0, reads = 0
-        logical :: uniform = .false.
+        logical :: uniform = .false., constant = .false.
     end type var_t
 
     !> S_SET var = e. S_IF e then block b1 else b2. S_LOOP var = e, e2 over b1, or without
-    !> a counter. S_SPLINE and S_CALL number `var` in the list of splines or calls.
+    !> a counter. S_SPLINE and S_CALL number `var` in the list of splines or calls. After a
+    !> free S_SET nobody reads what the lanes that skip it had in the variable.
     type :: stmt_t
         integer :: what = 0, var = 0, e = 0, e2 = 0, b1 = 0, b2 = 0
+        logical :: free = .false.
     end type stmt_t
 
     type :: block_t
@@ -66,9 +70,11 @@ module fortgen_program_ir
     end type spline_t
 
     !> A call of another instance. An argument is the argument whole(k) of this one, or
-    !> the variable scalar(k), which the callee sets if written(k).
+    !> the variable scalar(k), which the callee sets if written(k). Ahead of them goes the
+    !> mask of the lanes that take part if `masked`.
     type :: call_t
         character(:), allocatable :: name
+        logical :: masked = .false.
         integer, allocatable :: whole(:), scalar(:)
         logical, allocatable :: written(:)
     end type call_t
@@ -77,6 +83,8 @@ module fortgen_program_ir
         character(:), allocatable :: name, type
         integer :: ty = TY_NONE
         logical :: uniform = .false., written = .false.
+        !> For a part, the number of what its caller passes.
+        integer :: origin = 0
     end type argument_t
 
     type :: flat_t
@@ -90,6 +98,8 @@ module fortgen_program_ir
         type(spline_t), allocatable :: spline(:)
         type(call_t), allocatable :: call(:)
         integer :: n_expr = 0, n_var = 0, n_stmt = 0, n_block = 0
+        !> Expressions by their content, if equal ones shall be one.
+        integer, allocatable :: hash(:)
     end type flat_t
 
     abstract interface
@@ -104,8 +114,29 @@ contains
         type(flat_t), intent(inout) :: f
         integer, intent(in) :: op, ty
         integer, intent(in), optional :: a, b, c, var
-        type(expr_t), allocatable :: grown(:)
+        type(expr_t) :: e
 
+        e = expr_t(op=op, ty=ty)
+        if (present(a)) e%a = a
+        if (present(b)) e%b = b
+        if (present(c)) e%c = c
+        if (present(var)) e%var = var
+        id = copy_expr(f, e)
+    end function new_expr
+
+    !> The number of the expression e, that of an equal one if there is a hash.
+    integer function copy_expr(f, e) result(id)
+        type(flat_t), intent(inout) :: f
+        type(expr_t), intent(in) :: e
+        type(expr_t), allocatable :: grown(:)
+        integer :: at
+
+        at = 0
+        if (allocated(f%hash)) then
+            at = slot(f, e)
+            id = f%hash(at)
+            if (id > 0) return
+        end if
         if (.not. allocated(f%expr)) allocate (f%expr(4096))
         if (f%n_expr == size(f%expr)) then
             allocate (grown(2*f%n_expr))
@@ -114,12 +145,52 @@ contains
         end if
         f%n_expr = f%n_expr + 1
         id = f%n_expr
-        f%expr(id) = expr_t(op=op, ty=ty)
-        if (present(a)) f%expr(id)%a = a
-        if (present(b)) f%expr(id)%b = b
-        if (present(c)) f%expr(id)%c = c
-        if (present(var)) f%expr(id)%var = var
-    end function new_expr
+        f%expr(id) = e
+        if (at == 0) return
+        f%hash(at) = id
+        if (2*f%n_expr > size(f%hash)) call start_hash(f)
+    end function copy_expr
+
+    !> From here on equal expressions are one.
+    subroutine start_hash(f)
+        type(flat_t), intent(inout) :: f
+        integer :: k
+
+        if (allocated(f%hash)) deallocate (f%hash)
+        allocate (f%hash(8*max(1024, f%n_expr)), source=0)
+        do k = 1, f%n_expr
+            f%hash(slot(f, f%expr(k))) = k
+        end do
+    end subroutine start_hash
+
+    !> Position in the hash of an expression equal to e, or the free one for it.
+    pure integer function slot(f, e) result(at)
+        type(flat_t), intent(in) :: f
+        type(expr_t), intent(in) :: e
+        integer(int64), parameter :: PRIME = 2147483647_int64
+        integer(int64) :: h, part(8)
+        integer :: k
+
+        part = [int(e%op, int64), int(e%ty, int64), int(e%a, int64), int(e%b, int64), &
+            int(e%c, int64), int(e%var, int64), e%ival, transfer(e%rval, 0_int64)]
+        h = 7
+        do k = 1, size(part)
+            h = modulo(h*1000003_int64 + modulo(part(k), PRIME), PRIME)
+        end do
+        at = 1 + int(modulo(h, int(size(f%hash), int64)))
+        do while (f%hash(at) > 0)
+            if (equal(f%expr(f%hash(at)), e)) return
+            at = 1 + modulo(at, size(f%hash))
+        end do
+    end function slot
+
+    pure logical function equal(x, y)
+        type(expr_t), intent(in) :: x, y
+
+        equal = x%op == y%op .and. x%ty == y%ty .and. x%a == y%a .and. x%b == y%b .and. &
+            x%c == y%c .and. x%var == y%var .and. x%ival == y%ival .and. &
+            transfer(x%rval, 0_int64) == transfer(y%rval, 0_int64)
+    end function equal
 
     integer function new_var(f, name, ty, class) result(id)
         type(flat_t), intent(inout) :: f
@@ -136,10 +207,10 @@ contains
             call move_alloc(grown, f%var)
         end if
         unique = name
-        copy = f%n_var
+        copy = 1
         do while (any_named())
             copy = copy + 1
-            unique = name//'_x'//chars(str(copy))
+            unique = name//'_'//chars(str(copy))
         end do
         f%n_var = f%n_var + 1
         id = f%n_var
@@ -220,7 +291,7 @@ contains
         is_real = ty == TY_SP .or. ty == TY_DP
     end function is_real
 
-    logical function is_constant(f, e)
+    pure logical function is_constant(f, e)
         type(flat_t), intent(in) :: f
         integer, intent(in) :: e
 
@@ -232,10 +303,11 @@ contains
         type(flat_t), intent(inout) :: f
         real(real64), intent(in) :: value
         integer, intent(in) :: ty
+        type(expr_t) :: e
 
-        id = new_expr(f, OP_REAL, ty)
-        f%expr(id)%rval = value
-        if (ty == TY_SP) f%expr(id)%rval = real(real(value, real32), real64)
+        e = expr_t(op=OP_REAL, ty=ty, rval=value)
+        if (ty == TY_SP) e%rval = real(real(value, real32), real64)
+        id = copy_expr(f, e)
     end function real_literal
 
     integer function int_literal(f, value, ty) result(id)
@@ -243,16 +315,14 @@ contains
         integer(int64), intent(in) :: value
         integer, intent(in) :: ty
 
-        id = new_expr(f, OP_INT, ty)
-        f%expr(id)%ival = value
+        id = copy_expr(f, expr_t(op=OP_INT, ty=ty, ival=value))
     end function int_literal
 
     integer function bool_literal(f, value) result(id)
         type(flat_t), intent(inout) :: f
         logical, intent(in) :: value
 
-        id = new_expr(f, OP_BOOL, TY_BOOL)
-        if (value) f%expr(id)%ival = 1
+        id = copy_expr(f, expr_t(op=OP_BOOL, ty=TY_BOOL, ival=merge(1_int64, 0_int64, value)))
     end function bool_literal
 
     integer function var_expr(f, var) result(id)
@@ -297,50 +367,54 @@ contains
         if (op == OP_FROM_BITS) res = merge(TY_SP, TY_DP, ty == TY_I4)
     end function type_of_result
 
-    integer function unary(f, op, a) result(id)
+    recursive integer function unary(f, op, a) result(id)
         type(flat_t), intent(inout) :: f
         integer, intent(in) :: op, a
         type(expr_t) :: e
 
         e = f%expr(a)
-        if (e%op == OP_REAL) then
-            select case (op)
-            case (OP_NEG)
-                id = real_literal(f, -e%rval, e%ty)
-                return
-            case (OP_ABS)
-                id = real_literal(f, abs(e%rval), e%ty)
-                return
-            case (OP_SQRT)
-                id = real_literal(f, sqrt(e%rval), e%ty)
-                return
-            end select
-        else if (e%op == OP_INT .and. op == OP_NEG) then
-            id = int_literal(f, -e%ival, e%ty)
-            return
-        else if (e%op == OP_BOOL .and. op == OP_NOT) then
-            id = bool_literal(f, e%ival == 0)
-            return
-        end if
-        id = new_expr(f, op, type_of_result(op, e%ty), a)
+        id = 0
+        select case (e%op)
+        case (OP_REAL)
+            if (op == OP_NEG) id = real_literal(f, -e%rval, e%ty)
+            if (op == OP_ABS) id = real_literal(f, abs(e%rval), e%ty)
+            if (op == OP_SQRT) id = real_literal(f, sqrt(e%rval), e%ty)
+        case (OP_INT)
+            if (op == OP_NEG) id = int_literal(f, -e%ival, e%ty)
+        case (OP_BOOL)
+            if (op == OP_NOT) id = bool_literal(f, e%ival == 0)
+        case (OP_NEG, OP_NOT)
+            if (op == e%op) id = e%a
+        case (OP_SUB)
+            if (op == OP_NEG) id = binary(f, OP_SUB, e%b, e%a)
+        case (OP_MUL)
+            if (op == OP_NEG .and. f%expr(e%a)%op == OP_REAL) &
+                id = binary(f, OP_MUL, unary(f, OP_NEG, e%a), e%b)
+        end select
+        if (id == 0) id = new_expr(f, op, type_of_result(op, e%ty), a)
     end function unary
 
     integer function select_expr(f, cond, a, b) result(id)
         type(flat_t), intent(inout) :: f
         integer, intent(in) :: cond, a, b
 
-        if (f%expr(cond)%op == OP_BOOL) then
+        if (a == b) then
+            id = a
+        else if (f%expr(cond)%op == OP_BOOL) then
             id = merge(a, b, f%expr(cond)%ival /= 0)
+        else if (f%expr(cond)%op == OP_NOT) then
+            id = new_expr(f, OP_SELECT, f%expr(a)%ty, f%expr(cond)%a, b, a)
         else
             id = new_expr(f, OP_SELECT, f%expr(a)%ty, cond, a, b)
         end if
     end function select_expr
 
     !> Operands of equal type.
-    integer function binary(f, op, a, b) result(id)
+    recursive integer function binary(f, op, a, b) result(id)
         type(flat_t), intent(inout) :: f
         integer, intent(in) :: op, a, b
         type(expr_t) :: x, y
+        integer :: first, second
 
         x = f%expr(a)
         y = f%expr(b)
@@ -357,17 +431,150 @@ contains
                 id = b
                 if ((op == OP_AND) .eqv. (y%ival /= 0)) id = a
             end if
+        else if (is_real(x%ty)) then
+            id = simplify_real(f, op, a, b)
         else if (y%op == OP_INT .and. (op == OP_ADD .or. op == OP_SUB)) then
             id = shifted_index(f, a, merge(y%ival, -y%ival, op == OP_ADD))
         else if (x%op == OP_INT .and. op == OP_ADD) then
             id = shifted_index(f, b, x%ival)
         else if (y%op == OP_INT .and. op == OP_MUL) then
             if (y%ival == 1) id = a
+            if (y%ival == 0) id = b
         else if (x%op == OP_INT .and. op == OP_MUL) then
             if (x%ival == 1) id = b
+            if (x%ival == 0) id = a
         end if
-        if (id == 0) id = new_expr(f, op, type_of_result(op, x%ty), a, b)
+        if (id > 0) return
+        first = a
+        second = b
+        ! One order for operands that commute, so that equal values are one expression.
+        if (allocated(f%hash) .and. a > b .and. .not. is_constant(f, a) .and. &
+            .not. is_constant(f, b)) then
+            select case (op)
+            case (OP_ADD, OP_MUL, OP_AND, OP_OR, OP_IAND, OP_IOR, OP_IEOR)
+                first = b
+                second = a
+            end select
+        end if
+        id = new_expr(f, op, type_of_result(op, x%ty), first, second)
     end function binary
+
+    !> The same real value to the last bit from fewer operations, or 0. A constant factor
+    !> goes first and signs go outwards. Zero times something is zero, and the sign of a
+    !> zero may change.
+    recursive integer function simplify_real(f, op, a, b) result(id)
+        type(flat_t), intent(inout) :: f
+        integer, intent(in) :: op, a, b
+        type(expr_t) :: x, y
+
+        x = f%expr(a)
+        y = f%expr(b)
+        id = 0
+        select case (op)
+        case (OP_MUL)
+            if (y%op == OP_REAL) then
+                id = binary(f, op, b, a)
+            else if (x%op == OP_REAL) then
+                if (same(x%rval, 1.0_real64)) id = b
+                if (same(x%rval, 0.0_real64)) id = a
+                if (same(x%rval, -1.0_real64)) id = unary(f, OP_NEG, b)
+                if (id > 0) return
+                if (y%op == OP_NEG) then
+                    id = binary(f, op, unary(f, OP_NEG, a), y%a)
+                else if (y%op == OP_MUL) then
+                    if (f%expr(y%a)%op /= OP_REAL) return
+                    if (is_power(x%rval) .or. is_power(f%expr(y%a)%rval)) &
+                        id = binary(f, op, binary(f, op, a, y%a), y%b)
+                end if
+            else if (x%op == OP_NEG) then
+                id = unary(f, OP_NEG, binary(f, op, x%a, b))
+            else if (y%op == OP_NEG) then
+                id = unary(f, OP_NEG, binary(f, op, a, y%a))
+            else if (has_power(f, x)) then
+                id = binary(f, op, x%a, binary(f, op, x%b, b))
+            else if (has_power(f, y)) then
+                id = binary(f, op, y%a, binary(f, op, a, y%b))
+            end if
+        case (OP_ADD)
+            if (is_zero(x)) then
+                id = b
+            else if (is_zero(y)) then
+                id = a
+            else if (is_negative(f, y)) then
+                id = binary(f, OP_SUB, a, unary(f, OP_NEG, b))
+            else if (is_negative(f, x)) then
+                id = binary(f, OP_SUB, b, unary(f, OP_NEG, a))
+            else if (has_power(f, x) .and. has_power(f, y) .and. x%a == y%a) then
+                id = binary(f, OP_MUL, x%a, binary(f, op, x%b, y%b))
+            end if
+        case (OP_SUB)
+            if (is_zero(x)) then
+                id = unary(f, OP_NEG, b)
+            else if (is_zero(y)) then
+                id = a
+            else if (is_negative(f, y)) then
+                id = binary(f, OP_ADD, a, unary(f, OP_NEG, b))
+            else if (x%op == OP_NEG) then
+                id = unary(f, OP_NEG, binary(f, OP_ADD, x%a, b))
+            else if (has_power(f, x) .and. has_power(f, y)) then
+                if (x%a == y%a) then
+                    id = binary(f, OP_MUL, x%a, binary(f, op, x%b, y%b))
+                else if (same(f%expr(x%a)%rval, -f%expr(y%a)%rval)) then
+                    id = binary(f, OP_MUL, x%a, binary(f, OP_ADD, x%b, y%b))
+                end if
+            end if
+        case (OP_DIV)
+            if (y%op == OP_REAL) then
+                if (is_power(y%rval)) id = binary(f, OP_MUL, &
+                    real_literal(f, 1.0_real64/y%rval, y%ty), a)
+            else if (x%op == OP_NEG) then
+                id = unary(f, OP_NEG, binary(f, op, x%a, b))
+            else if (y%op == OP_NEG) then
+                id = unary(f, OP_NEG, binary(f, op, a, y%a))
+            end if
+        end select
+    end function simplify_real
+
+    !> Whether the expression is minus something, a negative constant or a product with one.
+    pure logical function is_negative(f, x)
+        type(flat_t), intent(in) :: f
+        type(expr_t), intent(in) :: x
+
+        is_negative = x%op == OP_NEG
+        if (x%op == OP_REAL) is_negative = x%rval < 0.0_real64
+        if (x%op == OP_MUL) then
+            if (f%expr(x%a)%op == OP_REAL) is_negative = f%expr(x%a)%rval < 0.0_real64
+        end if
+    end function is_negative
+
+    !> Whether the expression is a product with a power of two.
+    pure logical function has_power(f, x)
+        type(flat_t), intent(in) :: f
+        type(expr_t), intent(in) :: x
+
+        has_power = x%op == OP_MUL
+        if (.not. has_power) return
+        has_power = f%expr(x%a)%op == OP_REAL .and. is_power(f%expr(x%a)%rval)
+    end function has_power
+
+    pure logical function is_zero(x)
+        type(expr_t), intent(in) :: x
+
+        is_zero = x%op == OP_REAL .and. same(x%rval, 0.0_real64)
+    end function is_zero
+
+    pure logical function same(x, y)
+        real(real64), intent(in) :: x, y
+
+        same = abs(x - y) <= 0.0_real64
+    end function same
+
+    !> A power of two, by which a product is exact.
+    pure logical function is_power(x)
+        real(real64), intent(in) :: x
+
+        is_power = same(abs(fraction(x)), 0.5_real64)
+    end function is_power
 
     !> e + by, with the constants of nested sums joined.
     integer function shifted_index(f, e, by) result(id)
@@ -498,75 +705,6 @@ contains
         w = w + expr_weight(f, f%expr(e)%a) + expr_weight(f, f%expr(e)%b) + &
             expr_weight(f, f%expr(e)%c)
     end function expr_weight
-
-    !> Variables that have the same value in every lane. Those set in a branch or a loop
-    !> that the lanes leave at different times, or twice, are not among them.
-    subroutine mark_uniform(f)
-        type(flat_t), intent(inout) :: f
-        logical :: changed, uniform
-        integer :: k
-
-        call count_uses(f)
-        do k = 1, f%n_var
-            f%var(k)%uniform = .true.
-            if (f%var(k)%class == V_ARGUMENT) f%var(k)%uniform = f%args(f%var(k)%arg)%uniform
-            if (f%var(k)%class == V_LOCAL .and. f%var(k)%sets /= 1) f%var(k)%uniform = .false.
-        end do
-        do k = 1, size(f%spline)
-            f%var(pack(f%spline(k)%sums, f%spline(k)%sums > 0))%uniform = .false.
-        end do
-        do k = 1, size(f%call)
-            associate (c => f%call(k))
-                f%var(pack(c%scalar, c%scalar > 0 .and. c%written))%uniform = .false.
-            end associate
-        end do
-        do
-            changed = .false.
-            call visit_block(1, .true.)
-            if (.not. changed) exit
-        end do
-
-    contains
-
-        recursive subroutine visit_block(b, same)
-            integer, intent(in) :: b
-            logical, intent(in) :: same
-            integer :: i
-
-            if (b == 0) return
-            do i = 1, f%block(b)%n
-                associate (s => f%stmt(f%block(b)%stmts(i)))
-                    select case (s%what)
-                    case (S_SET)
-                        uniform = same
-                        call for_each_var(f, s%e, check)
-                        if (.not. uniform .and. f%var(s%var)%uniform) then
-                            f%var(s%var)%uniform = .false.
-                            changed = .true.
-                        end if
-                    case (S_IF)
-                        uniform = same
-                        call for_each_var(f, s%e, check)
-                        block
-                            logical :: inner
-                            inner = uniform
-                            call visit_block(s%b1, inner)
-                            call visit_block(s%b2, inner)
-                        end block
-                    case (S_LOOP)
-                        call visit_block(s%b1, .false.)
-                    end select
-                end associate
-            end do
-        end subroutine visit_block
-
-        subroutine check(var)
-            integer, intent(in) :: var
-
-            if (.not. f%var(var)%uniform) uniform = .false.
-        end subroutine check
-
-    end subroutine mark_uniform
 
     subroutine count_uses(f)
         type(flat_t), intent(inout) :: f

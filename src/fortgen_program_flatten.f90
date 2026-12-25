@@ -1,7 +1,9 @@
 module fortgen_program_flatten
     !! From the nodes of a kernel program to straight code for one instance of one
-    !! procedure: calls are inlined, loops over constant ranges without EXIT unrolled,
-    !! arrays and derived types split into scalars, and branches on constants decided.
+    !! procedure: loops over constant ranges without EXIT are unrolled, arrays and derived
+    !! types split into scalars, and branches on constants decided. A call is inlined,
+    !! unless it repeats a long one with the same constants. Then the procedure becomes a
+    !! part of its own that both call.
     use, intrinsic :: iso_fortran_env, only: int64, real64
     use fortgen_string, only: str_t, str, chars
     use fortgen_program_parse
@@ -25,6 +27,8 @@ module fortgen_program_flatten
     end type instance_t
 
     integer, parameter :: MAX_RANK = 3
+    !> Statements from which a repeated procedure becomes a part.
+    integer, parameter :: LONG_PROCEDURE = 100
 
     !> A name in scope. elem holds one expression per element, a variable if the name can
     !> be assigned. A derived type has members instead.
@@ -57,19 +61,58 @@ module fortgen_program_flatten
         integer :: here = 1
         logical :: ok = .true.
         character(:), allocatable :: message
+        !> Calls with the same key do the same with their variables. Parts are what the
+        !> instance calls, `part_key` the call of each, empty in the count of the calls.
+        type(str_t), allocatable :: key(:), part_key(:)
+        integer, allocatable :: calls(:), length(:)
+        type(flat_t), allocatable :: parts(:)
+        logical :: counting = .true.
     end type state_t
+
+    !> The variables of a call in the order of the dummies: key describes the pattern,
+    !> actual is the variable of the caller for each scalar that the part has as argument.
+    type :: binding_t
+        character(:), allocatable :: key
+        integer, allocatable :: actual(:), whole(:)
+        logical :: possible = .true.
+    end type binding_t
 
 contains
 
-    subroutine flatten_program(p, instance, f, ok, message)
+    !> The code of an instance in the last of `parts`, behind the parts that it calls.
+    subroutine flatten_program(p, instance, parts, ok, message)
         type(program_t), intent(in) :: p
         type(instance_t), intent(in) :: instance
-        type(flat_t), intent(out) :: f
+        type(flat_t), allocatable, intent(out) :: parts(:)
         logical, intent(out) :: ok
         character(:), allocatable, intent(out) :: message
-        type(state_t) :: s
-        type(scope_t) :: scope
-        integer :: proc, k, arg
+        type(state_t) :: blank, s
+
+        call start(blank, p, instance)
+        allocate (blank%key(0), blank%part_key(0), blank%calls(0), blank%length(0))
+        allocate (blank%parts(0))
+        s = blank
+        call flatten_instance(s)
+        do while (s%ok)
+            blank%key = pack(s%key, s%calls > 1 .and. s%length >= LONG_PROCEDURE)
+            blank%length = pack(s%length, s%calls > 1 .and. s%length >= LONG_PROCEDURE)
+            blank%calls = 0*blank%length
+            blank%counting = .false.
+            s = blank
+            call flatten_instance(s)
+            ! A procedure within a part has fewer calls than before.
+            if (all(s%calls > 1)) exit
+        end do
+        ok = s%ok
+        message = s%message
+        if (.not. ok) return
+        parts = [s%parts, s%f]
+    end subroutine flatten_program
+
+    subroutine start(s, p, instance)
+        type(state_t), intent(out) :: s
+        type(program_t), intent(in) :: p
+        type(instance_t), intent(in) :: instance
 
         s%p = p
         s%instance = instance
@@ -78,17 +121,38 @@ contains
         if (.not. allocated(s%instance%uniform)) allocate (s%instance%uniform(0))
         if (.not. allocated(s%instance%kinds)) allocate (s%instance%kinds(0))
         if (.not. allocated(s%instance%external)) allocate (s%instance%external(0))
-        allocate (s%f%call(0), s%f%spline(0), s%f%args(0), s%global%names(0), scope%names(0))
-        s%f%name = chars(instance%name)
-        s%f%out_of_line = instance%out_of_line
+        call start_code(s, chars(instance%name))
+    end subroutine start
+
+    !> Empty code with the constants of the program in scope.
+    subroutine start_code(s, name)
+        type(state_t), intent(inout) :: s
+        character(*), intent(in) :: name
+        type(flat_t) :: f
+        integer :: k
+
+        allocate (f%call(0), f%spline(0), f%args(0))
+        f%name = name
+        f%out_of_line = s%instance%out_of_line
+        s%f = f
         s%here = new_block(s%f, 0, .false.)
-        proc = procedure_index(s, chars(instance%procedure))
-        if (proc == 0) call fail(s, 0, 'no procedure "'//chars(instance%procedure)//'"')
-        do k = 1, size(p%constants)
+        if (allocated(s%global%names)) deallocate (s%global%names)
+        allocate (s%global%names(0))
+        do k = 1, size(s%p%constants)
             if (.not. s%ok) exit
-            if (is_kind_name(p%constants(k))) cycle
-            call declare_constant(s, s%global, p%constants(k))
+            if (is_kind_name(s%p%constants(k))) cycle
+            call declare_constant(s, s%global, s%p%constants(k))
         end do
+    end subroutine start_code
+
+    subroutine flatten_instance(s)
+        type(state_t), intent(inout) :: s
+        type(scope_t) :: scope
+        integer :: proc, k, arg
+
+        allocate (scope%names(0))
+        proc = procedure_index(s, chars(s%instance%procedure))
+        if (proc == 0) call fail(s, 0, 'no procedure "'//chars(s%instance%procedure)//'"')
         if (s%ok) then
             associate (q => s%p%procedures(proc))
                 do k = 1, size(q%decls)
@@ -102,13 +166,9 @@ contains
                 call run(s, scope, q%body)
             end associate
         end if
-        ok = s%ok
-        message = s%message
-        if (.not. ok) return
+        if (.not. s%ok) return
         call remove_unused(s%f)
-        call mark_uniform(s%f)
-        f = s%f
-    end subroutine flatten_program
+    end subroutine flatten_instance
 
     subroutine fail(s, node, text)
         type(state_t), intent(inout) :: s
@@ -180,7 +240,7 @@ contains
     end function type_code
 
     !> Entity of a declaration without its elements.
-    type(entity_t) function shaped(s, scope, d) result(e)
+    recursive type(entity_t) function shaped(s, scope, d) result(e)
         type(state_t), intent(inout) :: s
         type(scope_t), intent(in) :: scope
         type(decl_t), intent(in) :: d
@@ -430,7 +490,7 @@ contains
         end do
     end function lookup
 
-    integer function constant_integer(s, scope, node) result(i)
+    recursive integer function constant_integer(s, scope, node) result(i)
         type(state_t), intent(inout) :: s
         type(scope_t), intent(in) :: scope
         integer, intent(in) :: node
@@ -504,7 +564,7 @@ contains
     end subroutine refer
 
     !> Element or section base(subscripts).
-    subroutine section(s, scope, node, base, e)
+    recursive subroutine section(s, scope, node, base, e)
         type(state_t), intent(inout) :: s
         type(scope_t), intent(in) :: scope
         integer, intent(in) :: node
@@ -991,7 +1051,7 @@ contains
         text = ''
     end function external_name
 
-    subroutine external_call(s, scope, proc, node)
+    recursive subroutine external_call(s, scope, proc, node)
         type(state_t), intent(inout) :: s
         type(scope_t), intent(in) :: scope
         integer, intent(in) :: proc, node
@@ -1044,7 +1104,7 @@ contains
         unused = new_stmt(s%f, s%here, S_CALL, var=size(s%f%call))
     end subroutine external_call
 
-    subroutine assign(s, scope, node)
+    recursive subroutine assign(s, scope, node)
         type(state_t), intent(inout) :: s
         type(scope_t), intent(in) :: scope
         integer, intent(in) :: node
@@ -1191,8 +1251,9 @@ contains
         type(entity_t) :: actual, dummy
         type(procedure_t) :: q
         type(value_t) :: v
-        integer :: kid, k, d, position, index, source, i
+        integer :: kid, k, d, position, index, source, i, start
         logical :: by_reference
+        type(binding_t) :: bound
 
         q = s%p%procedures(proc)
         inner%depth = scope%depth + 1
@@ -1282,11 +1343,367 @@ contains
                 return
             end if
         end do
+        if (.not. q%function) then
+            call bind_variables(s, inner, q, bound)
+            if (bound%possible .and. s%counting) then
+                start = s%f%n_stmt
+                call declare_locals(s, inner, q)
+                call run(s, inner, q%body)
+                call count_call(s, bound%key, s%f%n_stmt - start)
+                return
+            end if
+            if (bound%possible .and. repeated(s, bound%key)) then
+                call call_part(s, inner, q, bound)
+                return
+            end if
+        end if
         call declare_locals(s, inner, q)
         call run(s, inner, q%body)
         if (.not. s%ok .or. .not. q%function) return
         result = inner%names(lookup(inner, q%result))
     end subroutine inline
+
+    ! ----------------------------------------------------------------------- parts --
+
+    !> The variables that a call passes. A derived type that is an argument of this
+    !> instance goes on as a whole, everything else as scalars.
+    subroutine bind_variables(s, inner, q, bound)
+        type(state_t), intent(in) :: s
+        type(scope_t), intent(in) :: inner
+        type(procedure_t), intent(in) :: q
+        type(binding_t), intent(out) :: bound
+        integer :: k, i, d
+
+        bound%key = q%name
+        allocate (bound%actual(0), bound%whole(0))
+        do k = 1, size(q%args)
+            associate (e => inner%names(lookup(inner, chars(q%args(k)))))
+                bound%key = bound%key//';'
+                if (allocated(e%member)) then
+                    d = whole_argument(s%f, e)
+                    if (d > 0) then
+                        bound%key = bound%key//'w'//s%f%args(d)%name
+                        if (all(bound%whole /= d)) bound%whole = [bound%whole, d]
+                        cycle
+                    end if
+                    do i = 1, size(e%member)
+                        call add(e%member(i), .true.)
+                    end do
+                else
+                    d = declaration(q, chars(q%args(k)))
+                    call add(e, q%decls(d)%intent /= 'in')
+                end if
+            end associate
+        end do
+
+    contains
+
+        subroutine add(e, written)
+            type(entity_t), intent(in) :: e
+            logical, intent(in) :: written
+            integer :: j, at
+
+            if (e%table) then
+                bound%possible = .false.
+                return
+            end if
+            do j = 1, size(e%elem)
+                associate (x => s%f%expr(e%elem(j)))
+                    if (is_constant(s%f, e%elem(j))) then
+                        bound%key = bound%key//',c'//literal(x)
+                        cycle
+                    end if
+                    if (x%op /= OP_VAR) then
+                        bound%possible = .false.
+                        return
+                    end if
+                    associate (v => s%f%var(x%var))
+                        if (v%class == V_ARGUMENT) then
+                            ! The part may have the whole argument as well.
+                            if (written .and. len(s%f%args(v%arg)%type) > 0) &
+                                bound%possible = .false.
+                        end if
+                    end associate
+                    at = findloc(bound%actual, x%var, dim=1)
+                    if (at == 0) then
+                        bound%actual = [bound%actual, x%var]
+                        at = size(bound%actual)
+                    end if
+                    bound%key = bound%key//',v'//chars(str(at))
+                end associate
+            end do
+        end subroutine add
+
+    end subroutine bind_variables
+
+    function literal(x) result(text)
+        type(expr_t), intent(in) :: x
+        character(:), allocatable :: text
+        character(80) :: line
+
+        write (line, '(i0, a, i0, a, z16.16)') x%ty, '_', x%ival, '_', &
+            transfer(x%rval, 0_int64)
+        text = trim(line)
+    end function literal
+
+    !> The argument of the instance that a derived type is, or 0.
+    pure integer function whole_argument(f, e) result(arg)
+        type(flat_t), intent(in) :: f
+        type(entity_t), intent(in) :: e
+        integer :: var
+
+        arg = 0
+        if (size(e%member) == 0) return
+        if (e%member(1)%table) then
+            var = e%member(1)%elem(1)
+        else
+            var = f%expr(e%member(1)%elem(1))%var
+        end if
+        if (f%var(var)%class == V_ARGUMENT .or. f%var(var)%class == V_TABLE) &
+            arg = f%var(var)%arg
+        if (arg == 0) return
+        if (len(f%args(arg)%type) == 0) arg = 0
+    end function whole_argument
+
+    subroutine count_call(s, key, length)
+        type(state_t), intent(inout) :: s
+        character(*), intent(in) :: key
+        integer, intent(in) :: length
+        integer :: k
+
+        do k = 1, size(s%key)
+            if (chars(s%key(k)) == key) then
+                s%calls(k) = s%calls(k) + 1
+                return
+            end if
+        end do
+        s%key = [s%key, str(key)]
+        s%calls = [s%calls, 1]
+        s%length = [s%length, length]
+    end subroutine count_call
+
+    !> Whether the calls with this key go to a part.
+    logical function repeated(s, key)
+        type(state_t), intent(in) :: s
+        character(*), intent(in) :: key
+        integer :: k
+
+        repeated = .false.
+        do k = 1, size(s%key)
+            if (chars(s%key(k)) == key) repeated = .true.
+        end do
+    end function repeated
+
+    !> Call the part for the procedure q, and write it if this is the first call.
+    recursive subroutine call_part(s, inner, q, bound)
+        type(state_t), intent(inout) :: s
+        type(scope_t), intent(in) :: inner
+        type(procedure_t), intent(in) :: q
+        type(binding_t), intent(in) :: bound
+        type(call_t) :: c
+        integer :: k, arg, var, unused, n_whole
+
+        call count_call(s, bound%key, 0)
+        do k = 1, size(s%part_key)
+            if (chars(s%part_key(k)) == bound%key) exit
+        end do
+        if (k > size(s%part_key)) call write_part(s, inner, q, bound)
+        if (.not. s%ok) return
+        do k = 1, size(s%part_key)
+            if (chars(s%part_key(k)) == bound%key) exit
+        end do
+        associate (part => s%parts(k))
+            c%name = part%name
+            c%masked = .true.
+            allocate (c%whole(0), c%scalar(0), c%written(0))
+            n_whole = size(bound%whole)
+            do arg = 2, size(part%args)
+                c%written = [c%written, part%args(arg)%written]
+                if (part%args(arg)%origin <= n_whole) then
+                    c%whole = [c%whole, bound%whole(part%args(arg)%origin)]
+                    c%scalar = [c%scalar, 0]
+                    if (part%args(arg)%written) &
+                        s%f%args(bound%whole(part%args(arg)%origin))%written = .true.
+                    cycle
+                end if
+                var = bound%actual(part%args(arg)%origin - n_whole)
+                if (shared_by_lanes(s%f, var)) then
+                    k = new_var(s%f, 'copy', s%f%var(var)%ty, V_LOCAL)
+                    unused = new_stmt(s%f, s%here, S_SET, var=k, e=var_expr(s%f, var))
+                    var = k
+                end if
+                c%whole = [c%whole, 0]
+                c%scalar = [c%scalar, var]
+            end do
+        end associate
+        s%f%call = [s%f%call, c]
+        unused = new_stmt(s%f, s%here, S_CALL, var=size(s%f%call))
+    end subroutine call_part
+
+    !> A counter or a member of an argument that the lanes share is no array over them.
+    pure logical function shared_by_lanes(f, var)
+        type(flat_t), intent(in) :: f
+        integer, intent(in) :: var
+
+        shared_by_lanes = f%var(var)%class == V_COUNTER
+        if (f%var(var)%class == V_ARGUMENT) shared_by_lanes = f%args(f%var(var)%arg)%uniform
+    end function shared_by_lanes
+
+    !> The procedure q as code of its own. Its first argument tells which lanes take part.
+    recursive subroutine write_part(s, inner, q, bound)
+        type(state_t), intent(inout) :: s
+        type(scope_t), intent(in) :: inner
+        type(procedure_t), intent(in) :: q
+        type(binding_t), intent(in) :: bound
+        type(state_t) :: t
+        type(scope_t) :: scope
+        type(entity_t) :: e
+        type(argument_t) :: a
+        integer, allocatable :: scalars(:)
+        integer :: k, i, on, body, unused, outer
+        logical :: is_whole
+
+        t%p = s%p
+        t%instance = s%instance
+        t%instance%out_of_line = .true.
+        t%message = ''
+        t%key = s%key
+        t%calls = s%calls
+        t%length = s%length
+        t%part_key = s%part_key
+        t%parts = s%parts
+        t%counting = .false.
+        call start_code(t, chars(s%instance%name)//'_'//q%name//'_'// &
+            chars(str(size(s%parts) + 1)))
+        scope%depth = inner%depth
+        allocate (scope%names(0))
+
+        a%name = 'on'
+        a%type = ''
+        a%ty = TY_BOOL
+        t%f%args = [a]
+        on = new_var(t%f, 'on', TY_BOOL, V_ARGUMENT)
+        t%f%var(on)%arg = 1
+        do k = 1, size(bound%whole)
+            a = s%f%args(bound%whole(k))
+            a%written = .false.
+            a%origin = k
+            t%f%args = [t%f%args, a]
+        end do
+        allocate (scalars(size(bound%actual)), source=0)
+        do k = 1, size(inner%names)
+            e = inner%names(k)
+            is_whole = .false.
+            if (allocated(e%member)) then
+                i = whole_argument(s%f, e)
+                is_whole = i > 0
+                if (is_whole) then
+                    i = 1 + findloc(bound%whole, i, dim=1)
+                    deallocate (e%member)
+                    call fill_members(t, e, i)
+                else
+                    do i = 1, size(e%member)
+                        call translate(e%member(i), e%name//'_'//e%member(i)%name)
+                    end do
+                end if
+            else
+                call translate(e, e%name)
+            end if
+            call declare(scope, e)
+        end do
+
+        outer = t%here
+        body = new_block(t%f, outer, .false.)
+        t%here = body
+        call declare_locals(t, scope, q)
+        call run(t, scope, q%body)
+        t%here = outer
+        unused = new_stmt(t%f, outer, S_IF, e=var_expr(t%f, on), b1=body)
+        s%ok = t%ok
+        s%message = t%message
+        if (.not. s%ok) return
+        call remove_unused(t%f)
+        call drop_arguments(t%f)
+        s%calls = t%calls
+        s%parts = [t%parts, t%f]
+        s%part_key = [t%part_key, str(bound%key)]
+
+    contains
+
+        !> Constants stay, and a variable becomes the argument for its number in `actual`.
+        subroutine translate(x, base)
+            type(entity_t), intent(inout) :: x
+            character(*), intent(in) :: base
+            integer :: j, at, id, number(MAX_RANK)
+
+            do j = 1, size(x%elem)
+                associate (from => s%f%expr(x%elem(j)))
+                    if (is_constant(s%f, x%elem(j))) then
+                        x%elem(j) = copy_expr(t%f, from)
+                        cycle
+                    end if
+                    at = findloc(bound%actual, from%var, dim=1)
+                    if (scalars(at) == 0) then
+                        number(1) = modulo(j - 1, x%extent(1))
+                        number(2) = modulo((j - 1)/x%extent(1), x%extent(2))
+                        number(3) = (j - 1)/(x%extent(1)*x%extent(2))
+                        id = new_var(t%f, element_name(base//'_', x, number), from%ty, &
+                            V_ARGUMENT)
+                        a%name = t%f%var(id)%name
+                        a%type = ''
+                        a%ty = from%ty
+                        a%uniform = .false.
+                        a%written = .false.
+                        a%origin = size(bound%whole) + at
+                        t%f%args = [t%f%args, a]
+                        t%f%var(id)%arg = size(t%f%args)
+                        scalars(at) = id
+                    end if
+                    x%elem(j) = var_expr(t%f, scalars(at))
+                end associate
+            end do
+        end subroutine translate
+
+    end subroutine write_part
+
+    !> Leave out the arguments of a part that it does not use.
+    subroutine drop_arguments(f)
+        type(flat_t), intent(inout) :: f
+        type(argument_t), allocatable :: args(:)
+        integer :: place(size(f%args)), k
+        logical :: used(size(f%args))
+
+        call count_uses(f)
+        used = .false.
+        used(1) = .true.
+        do k = 1, f%n_var
+            associate (v => f%var(k))
+                if (v%class /= V_ARGUMENT .and. v%class /= V_TABLE) cycle
+                if (v%reads + v%sets > 0) used(v%arg) = .true.
+                if (v%sets > 0) f%args(v%arg)%written = .true.
+            end associate
+        end do
+        do k = 1, size(f%spline)
+            used(f%var(f%spline(k)%table)%arg) = .true.
+        end do
+        do k = 1, size(f%call)
+            used(pack(f%call(k)%whole, f%call(k)%whole > 0)) = .true.
+        end do
+        allocate (args(0))
+        place = 0
+        do k = 1, size(f%args)
+            if (.not. used(k)) cycle
+            args = [args, f%args(k)]
+            place(k) = size(args)
+        end do
+        do k = 1, f%n_var
+            if (f%var(k)%arg > 0) f%var(k)%arg = place(f%var(k)%arg)
+        end do
+        do k = 1, size(f%call)
+            where (f%call(k)%whole > 0) f%call(k)%whole = place(max(1, f%call(k)%whole))
+        end do
+        call move_alloc(args, f%args)
+    end subroutine drop_arguments
 
     !> Whether the node names a variable or a constant, not a function or a value.
     recursive logical function is_designator(s, scope, node) result(yes)
@@ -1307,7 +1724,7 @@ contains
 
     !> call bspline_sums(nodes, corner, stride2, stride3, w, sums), see spline_t. The
     !> corner is the position in the table ahead of its first node.
-    subroutine spline(s, scope, node)
+    recursive subroutine spline(s, scope, node)
         type(state_t), intent(inout) :: s
         type(scope_t), intent(in) :: scope
         integer, intent(in) :: node

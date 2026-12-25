@@ -11,9 +11,10 @@ module fortgen_program_emit
     use, intrinsic :: iso_fortran_env, only: int64, real32, real64
     use fortgen_string, only: str_t, str, chars, shortest_decimal
     use fortgen_buffer, only: buffer_t
-    use fortgen_layout, only: wrap_fortran_source
+    use fortgen_layout, only: wrap_fortran_source, wrap_c_source
     use fortgen_program_parse, only: program_t, decl_t, N_INT
     use fortgen_program_ir
+    use fortgen_program_optimize, only: optimize_program
     implicit none
     private
 
@@ -37,8 +38,8 @@ module fortgen_program_emit
         integer :: dialect = FORTRAN
         type(segment_t), allocatable :: segments(:)
         integer :: n = 0
-        !> Segment of a variable, or -1 for several, and the block that holds all its uses.
-        integer, allocatable :: segment_of(:), home(:)
+        !> Segment of a variable, or -1 for several.
+        integer, allocatable :: segment_of(:)
         integer :: indent = 2
     end type writer_t
 
@@ -53,26 +54,39 @@ contains
 
     ! ----------------------------------------------------------------- expressions --
 
-    recursive subroutine put_expr(w, b, e, mask)
-        !! Loads take the first element where `mask` is false.
+    recursive subroutine put_expr(w, b, e, mask, level)
+        !! Text that needs no parentheses beside an operator that binds as `level`: 0 for
+        !! none, ADDS and FACTOR for + and *, ATOM for the right of * and /. An index is
+        !! safe in the lanes outside of `mask`.
         type(writer_t), intent(in) :: w
         type(buffer_t), intent(inout) :: b
         integer, intent(in) :: e
         character(*), intent(in) :: mask
-        logical :: fortran_text
+        integer, intent(in), optional :: level
+        integer, parameter :: ADDS = 1, FACTOR = 2, ATOM = 3
+        logical :: fortran_text, closed
+        integer :: around
 
+        around = 0
+        if (present(level)) around = level
         fortran_text = w%dialect == FORTRAN
         associate (x => w%f%expr(e))
             select case (x%op)
             case (OP_VAR)
                 call b%put('#'//number(x%var)//';')
             case (OP_REAL)
+                closed = around > 0 .and. x%rval < 0.0_real64
+                if (closed) call b%put('(')
                 call b%put(real_text(w, x%rval, x%ty))
+                if (closed) call b%put(')')
             case (OP_INT)
+                closed = around > 0 .and. x%ival < 0
+                if (closed) call b%put('(')
                 call b%put(int_text(w, x%ival, x%ty))
+                if (closed) call b%put(')')
             case (OP_BOOL)
                 if (fortran_text) then
-                    call b%put(trim(merge('(-1)', '0   ', x%ival /= 0)))
+                    call b%put(trim(merge('-1', '0 ', x%ival /= 0)))
                 else
                     call b%put(trim(merge('true ', 'false', x%ival /= 0)))
                 end if
@@ -80,41 +94,49 @@ contains
                 if (x%ty == TY_I8 .and. .not. fortran_text) then
                     ! Signed overflow has no value in C++.
                     call b%put('(FG_LONG)((FG_ULONG)')
-                    call put_expr(w, b, x%a, mask)
+                    call put_expr(w, b, x%a, mask, ATOM)
                     call b%put(' '//operator_text(x%op, fortran_text)//' (FG_ULONG)')
-                    call put_expr(w, b, x%b, mask)
+                    call put_expr(w, b, x%b, mask, ATOM)
                     call b%put(')')
+                else if (x%op == OP_MUL) then
+                    call infix(FACTOR, FACTOR, ATOM)
                 else
-                    call infix()
+                    call infix(ADDS, ADDS, FACTOR)
                 end if
             case (OP_DIV)
-                call infix()
+                call infix(FACTOR, FACTOR, ATOM)
             case (OP_AND, OP_OR)
                 if (fortran_text) then
                     call call_text(trim(merge('iand', 'ior ', x%op == OP_AND)))
                 else
-                    call infix()
+                    call infix(0, beside(x%a), beside(x%b))
                 end if
             case (OP_LT, OP_LE, OP_GT, OP_GE, OP_EQ, OP_NE)
                 if (.not. fortran_text) then
-                    call infix()
+                    call infix(0, ADDS, ADDS)
                 else if (w%f%expr(x%a)%ty == TY_BOOL) then
                     if (x%op == OP_EQ) call b%put('not(')
                     call call_text('ieor')
                     if (x%op == OP_EQ) call b%put(')')
                 else
                     call b%put('merge(-1, 0, ')
-                    call infix()
+                    around = 0
+                    call infix(0, ADDS, ADDS)
                     call b%put(')')
                 end if
             case (OP_NEG)
-                call b%put('(-')
-                call put_expr(w, b, x%a, mask)
-                call b%put(')')
+                closed = around > ADDS
+                if (closed) call b%put('(')
+                call b%put('-')
+                call put_expr(w, b, x%a, mask, FACTOR)
+                if (closed) call b%put(')')
             case (OP_NOT)
-                call b%put(trim(merge('not(', '(!  ', fortran_text)))
-                call put_expr(w, b, x%a, mask)
-                call b%put(')')
+                if (fortran_text) then
+                    call call_text('not')
+                else
+                    call b%put('!')
+                    call put_expr(w, b, x%a, mask, ATOM)
+                end if
             case (OP_SELECT)
                 if (fortran_text) then
                     call b%put('pick(')
@@ -123,15 +145,16 @@ contains
                     call put_expr(w, b, x%c, mask)
                     call b%put(', ')
                     call put_expr(w, b, x%a, mask)
+                    call b%put(')')
                 else
-                    call b%put('(')
-                    call put_expr(w, b, x%a, mask)
+                    if (around > 0) call b%put('(')
+                    call put_expr(w, b, x%a, mask, ADDS)
                     call b%put(' ? ')
-                    call put_expr(w, b, x%b, mask)
+                    call put_expr(w, b, x%b, mask, ADDS)
                     call b%put(' : ')
-                    call put_expr(w, b, x%c, mask)
+                    call put_expr(w, b, x%c, mask, ADDS)
+                    if (around > 0) call b%put(')')
                 end if
-                call b%put(')')
             case (OP_FLOOR)
                 if (fortran_text) then
                     ! aint has a vector instruction where floor has none.
@@ -139,7 +162,7 @@ contains
                     call put_expr(w, b, x%a, mask)
                     call b%put(') - merge('//real_text(w, 1.0_real64, x%ty)//', '// &
                         real_text(w, 0.0_real64, x%ty)//', ')
-                    call put_expr(w, b, x%a, mask)
+                    call put_expr(w, b, x%a, mask, ADDS)
                     call b%put(' < aint(')
                     call put_expr(w, b, x%a, mask)
                     call b%put(')))')
@@ -162,22 +185,30 @@ contains
                 call cast_text()
             case (OP_LOAD)
                 call load_text()
+            case (OP_SAFE)
+                if (len(mask) > 0) then
+                    call b%put('pick(')
+                    call put_expr(w, b, x%a, mask)
+                    call b%put(', '//int_text(w, x%ival, x%ty)//', '//mask//')')
+                else
+                    call put_expr(w, b, x%a, mask, around)
+                end if
             case (OP_IAND, OP_IOR, OP_IEOR)
                 if (fortran_text) then
                     if (x%op == OP_IAND) call call_text('iand')
                     if (x%op == OP_IOR) call call_text('ior')
                     if (x%op == OP_IEOR) call call_text('ieor')
                 else
-                    call infix()
+                    call infix(0, ATOM, ATOM)
                 end if
             case (OP_SHIFTL, OP_SHIFTR)
                 if (fortran_text) then
                     call call_text(merge('shiftl', 'shiftr', x%op == OP_SHIFTL))
                 else
                     call b%put('('//type_text(w, x%ty)//')(('//unsigned_text(x%ty)//')')
-                    call put_expr(w, b, x%a, mask)
+                    call put_expr(w, b, x%a, mask, ATOM)
                     call b%put(merge(' << ', ' >> ', x%op == OP_SHIFTL))
-                    call put_expr(w, b, x%b, mask)
+                    call put_expr(w, b, x%b, mask, ATOM)
                     call b%put(')')
                 end if
             case (OP_BITS, OP_FROM_BITS)
@@ -194,18 +225,42 @@ contains
 
     contains
 
-        subroutine infix()
-            call b%put('(')
-            call put_expr(w, b, w%f%expr(e)%a, mask)
-            call b%put(' '//operator_text(w%f%expr(e)%op, fortran_text)//' ')
-            call put_expr(w, b, w%f%expr(e)%b, mask)
-            call b%put(')')
+        !> An operator that binds as `mine`, between text for `left` and `right`.
+        recursive subroutine infix(mine, left, right)
+            integer, intent(in) :: mine, left, right
+            logical :: closed
+
+            closed = around > mine
+            if (closed) call b%put('(')
+            call put_expr(w, b, w%f%expr(e)%a, mask, left)
+            associate (x => w%f%expr(e), y => w%f%expr(w%f%expr(e)%b))
+                if (x%op == OP_ADD .and. y%op == OP_INT .and. y%ival < 0) then
+                    call b%put(' - '//int_text(w, -y%ival, y%ty))
+                else
+                    call b%put(' '//operator_text(x%op, fortran_text)//' ')
+                    call put_expr(w, b, x%b, mask, right)
+                end if
+            end associate
+            if (closed) call b%put(')')
         end subroutine infix
 
-        subroutine call_text(name)
+        !> Comparisons need no parentheses beside && and ||.
+        integer function beside(kid)
+            integer, intent(in) :: kid
+
+            beside = merge(0, ADDS, w%f%expr(kid)%op >= OP_LT .and. &
+                w%f%expr(kid)%op <= OP_NE)
+        end function beside
+
+        recursive subroutine call_text(name)
             character(*), intent(in) :: name
 
             call b%put(name//'(')
+            if (fortran_text .and. (name == 'min' .or. name == 'max')) then
+                call list_text(e, w%f%expr(e)%op)
+                call b%put(')')
+                return
+            end if
             call put_expr(w, b, w%f%expr(e)%a, mask)
             if (w%f%expr(e)%b > 0) then
                 call b%put(', ')
@@ -214,11 +269,23 @@ contains
             call b%put(')')
         end subroutine call_text
 
-        subroutine cast_text()
+        !> The operands of nested calls of the same function.
+        recursive subroutine list_text(id, op)
+            integer, intent(in) :: id, op
+
+            if (w%f%expr(id)%op /= op) then
+                call put_expr(w, b, id, mask)
+                return
+            end if
+            call list_text(w%f%expr(id)%a, op)
+            call b%put(', ')
+            call list_text(w%f%expr(id)%b, op)
+        end subroutine list_text
+
+        recursive subroutine cast_text()
             if (.not. fortran_text) then
-                call b%put('('//type_text(w, w%f%expr(e)%ty)//')(')
-                call put_expr(w, b, w%f%expr(e)%a, mask)
-                call b%put(')')
+                call b%put('('//type_text(w, w%f%expr(e)%ty)//')')
+                call put_expr(w, b, w%f%expr(e)%a, mask, ATOM)
                 return
             end if
             call b%put(trim(merge('real(', 'int( ', is_real(w%f%expr(e)%ty))))
@@ -226,40 +293,33 @@ contains
             call b%put(', '//kind_text(w%f%expr(e)%ty)//')')
         end subroutine cast_text
 
-        subroutine load_text()
+        recursive subroutine load_text()
             type(expr_t) :: index
             integer(int64) :: shift
 
             call b%put('#'//number(w%f%expr(e)%var)//';')
             if (fortran_text) then
                 call b%put('(')
-                if (len(mask) > 0 .and. .not. is_constant(w%f, w%f%expr(e)%a)) then
-                    call b%put('pick(')
-                    call put_expr(w, b, w%f%expr(e)%a, mask)
-                    call b%put(', '//int_text(w, 1_int64, &
-                        w%f%expr(w%f%expr(e)%a)%ty)//', '//mask//')')
-                else
-                    call put_expr(w, b, w%f%expr(e)%a, mask)
-                end if
+                call put_expr(w, b, w%f%expr(e)%a, mask)
                 call b%put(')')
                 return
             end if
             ! Positions count from one in the program.
             index = w%f%expr(w%f%expr(e)%a)
             call b%put('[')
-            shift = -1
             if (index%op == OP_INT) then
                 call b%put(chars(str(index%ival - 1)))
             else
+                shift = -1
                 if (index%op == OP_ADD) then
                     if (w%f%expr(index%b)%op == OP_INT) then
                         shift = shift + w%f%expr(index%b)%ival
-                        call put_expr(w, b, index%a, mask)
+                        call put_expr(w, b, index%a, mask, ADDS)
                     else
-                        call put_expr(w, b, w%f%expr(e)%a, mask)
+                        call put_expr(w, b, w%f%expr(e)%a, mask, ADDS)
                     end if
                 else
-                    call put_expr(w, b, w%f%expr(e)%a, mask)
+                    call put_expr(w, b, w%f%expr(e)%a, mask, ADDS)
                 end if
                 if (shift < 0) call b%put(' - '//chars(str(-shift)))
                 if (shift > 0) call b%put(' + '//chars(str(shift)))
@@ -303,10 +363,8 @@ contains
         text = shortest_decimal(value, ty == TY_SP)
         if (w%dialect == FORTRAN) then
             text = text//trim(merge('_sp', '_dp', ty == TY_SP))
-            if (value < 0.0_real64) text = '('//text//')'
         else if (ty == TY_SP) then
             text = text//'f'
-            if (value < 0.0_real64) text = '('//text//')'
         else
             ! The nearest double, and the nearest sum of two floats for Metal.
             high = real(value, real32)
@@ -336,7 +394,6 @@ contains
                 text = '(FG_LONG)'//text//'l'
             end if
         end if
-        if (value < 0) text = '('//text//')'
     end function int_text
 
     pure function kind_text(ty) result(text)
@@ -484,6 +541,20 @@ contains
             call b%line('    end function pick_'//kind)
             call b%line('')
         end do
+        call b%line('    !> Whether the mask is set in a lane.')
+        call b%line('    pure logical function any_lane(mask)')
+        call b%line('        integer(int32), intent(in) :: mask(lanes)')
+        call b%line('        integer(int32) :: bits')
+        call b%line('        integer :: lane')
+        call b%line('')
+        call b%line('        bits = 0')
+        call b%line('        !$omp simd simdlen(lanes) reduction(ior: bits)')
+        call b%line('        do lane = 1, lanes')
+        call b%line('            bits = ior(bits, mask(lane))')
+        call b%line('        end do')
+        call b%line('        any_lane = bits /= 0')
+        call b%line('    end function any_lane')
+        call b%line('')
         procedures = b%str()
     end subroutine emit_lanes_support
 
@@ -496,12 +567,12 @@ contains
         type(writer_t) :: w
         type(buffer_t) :: b
         character(:), allocatable :: line, dummies
-        integer :: k, s
+        integer :: k, s, ty
 
-        w%f = f
-        allocate (w%segments(256), w%segment_of(f%n_var + 1024), w%home(f%n_var + 1024))
+        call optimize_program(f, .true., w%f)
+        allocate (w%segments(256), w%segment_of(w%f%n_var + 1024))
         w%segment_of = 0
-        call find_homes(w)
+        call find_tables(w%f)
         call open_segment(w)
         call lanes_block(w, 1, '', '')
         line = ''
@@ -511,19 +582,19 @@ contains
         end do
         dummies = ''
         do k = 1, f%n_var
-            if (f%var(k)%class /= V_TABLE) cycle
+            if (.not. is_table(w%f, k)) cycle
             dummies = dummies//', '//variable_text(w, k, .false.)
         end do
         call b%line('    subroutine '//f%name//'('//line//')')
         call put_arguments()
         do k = 1, f%n_var
-            if (f%var(k)%class /= V_TABLE) cycle
+            if (.not. is_table(w%f, k)) cycle
             call b%line('        '//type_text(w, f%var(k)%ty)// &
                 ', pointer, contiguous :: '//variable_text(w, k, .false.)//'(:)')
         end do
         call b%line('')
         do k = 1, f%n_var
-            if (f%var(k)%class /= V_TABLE) cycle
+            if (.not. is_table(w%f, k)) cycle
             call b%line('        call c_f_pointer('//f%args(f%var(k)%arg)%name//'%'// &
                 f%var(k)%member//', '//variable_text(w, k, .false.)//', [1])')
         end do
@@ -535,23 +606,18 @@ contains
         call b%line('    subroutine '//f%name//'_lanes('//line//dummies//')')
         call put_arguments()
         do k = 1, f%n_var
-            if (f%var(k)%class /= V_TABLE) cycle
+            if (.not. is_table(w%f, k)) cycle
             call b%line('        '//type_text(w, f%var(k)%ty)//', intent(in) :: '// &
                 variable_text(w, k, .false.)//'(*)')
         end do
-        do k = 1, w%f%n_var
-            associate (v => w%f%var(k))
-                if (v%class /= V_LOCAL .and. v%class /= V_COUNTER) cycle
-                if (w%segment_of(k) == 0) cycle
-                line = type_text(w, v%ty)//' :: '//v%name
-                if (w%segment_of(k) < 0 .and. .not. v%uniform) line = line//'(lanes)'
-                call b%line('        '//line)
-            end associate
+        do ty = TY_SP, TY_BOOL
+            call put_locals(ty, .true.)
+            call put_locals(ty, .false.)
         end do
-        do k = 1, size(f%spline)
-            call spline_declarations(f%spline(k), k, spline_type(f, k), b)
+        do k = 1, size(w%f%spline)
+            call spline_declarations(w%f%spline(k), k, spline_type(w%f, k), b)
         end do
-        call b%line('        integer :: lane, some')
+        call b%line('        integer :: lane')
         call b%line('')
         do s = 1, w%n
             call put_segment(w, s, b)
@@ -560,6 +626,33 @@ contains
         source = wrap_fortran_source(b%str())
 
     contains
+
+        !> The local variables of a type, as arrays over the lanes or as scalars.
+        subroutine put_locals(ty, array)
+            integer, intent(in) :: ty
+            logical, intent(in) :: array
+            character(:), allocatable :: text, head
+            integer :: i
+
+            head = '        '//type_text(w, ty)
+            if (array) head = head//', dimension(lanes)'
+            head = head//' :: '
+            text = ''
+            do i = 1, w%f%n_var
+                associate (v => w%f%var(i))
+                    if (v%ty /= ty .or. w%segment_of(i) == 0) cycle
+                    if (v%class /= V_LOCAL .and. v%class /= V_COUNTER) cycle
+                    if (array .neqv. (w%segment_of(i) < 0 .and. .not. v%uniform)) cycle
+                    if (len(head) + len(text) + len(v%name) > 76) then
+                        call b%line(head//text)
+                        text = ''
+                    end if
+                    if (len(text) > 0) text = text//', '
+                    text = text//v%name
+                end associate
+            end do
+            if (len(text) > 0) call b%line(head//text)
+        end subroutine put_locals
 
         subroutine put_arguments()
             character(:), allocatable :: text
@@ -582,6 +675,26 @@ contains
         end subroutine put_arguments
 
     end subroutine emit_program_lanes
+
+    !> Count how often each variable and each table is read.
+    subroutine find_tables(f)
+        type(flat_t), intent(inout) :: f
+        integer :: k
+
+        call count_uses(f)
+        do k = 1, size(f%spline)
+            associate (v => f%var(f%spline(k)%table))
+                v%reads = v%reads + 1
+            end associate
+        end do
+    end subroutine find_tables
+
+    pure logical function is_table(f, var)
+        type(flat_t), intent(in) :: f
+        integer, intent(in) :: var
+
+        is_table = f%var(var)%class == V_TABLE .and. f%var(var)%reads > 0
+    end function is_table
 
     subroutine put_segment(w, s, b)
         type(writer_t), intent(in) :: w
@@ -683,89 +796,6 @@ contains
         w%segments(w%n)%indent = w%indent
     end subroutine force_segment
 
-    !> The innermost block with all uses of a variable. An assignment there needs no mask.
-    subroutine find_homes(w)
-        type(writer_t), intent(inout) :: w
-        integer :: here
-
-        w%home = 0
-        call visit(1)
-
-    contains
-
-        recursive subroutine visit(b)
-            integer, intent(in) :: b
-            integer :: i, x, j, k
-
-            if (b == 0) return
-            do i = 1, w%f%block(b)%n
-                associate (s => w%f%stmt(w%f%block(b)%stmts(i)))
-                    here = b
-                    if (s%what == S_SET) call use_it(s%var)
-                    call for_each_var(w%f, s%e, use_it)
-                    call for_each_var(w%f, s%e2, use_it)
-                    if (s%what == S_SPLINE) then
-                        associate (p => w%f%spline(s%var))
-                            call use_it(p%corner)
-                            call use_it(p%stride2)
-                            call use_it(p%stride3)
-                            do x = 1, 3
-                                do j = 1, p%orders
-                                    do k = 1, p%n
-                                        call use_it(p%w(k, j, x))
-                                    end do
-                                end do
-                            end do
-                            do k = 1, p%results
-                                do j = 1, p%nq
-                                    call use_it(p%sums(j, k))
-                                end do
-                            end do
-                        end associate
-                    end if
-                    if (s%what == S_CALL) then
-                        associate (c => w%f%call(s%var))
-                            do k = 1, size(c%scalar)
-                                if (c%scalar(k) > 0) call use_it(c%scalar(k))
-                            end do
-                        end associate
-                    end if
-                    call visit(s%b1)
-                    call visit(s%b2)
-                end associate
-            end do
-        end subroutine visit
-
-        subroutine use_it(var)
-            integer, intent(in) :: var
-
-            if (w%home(var) == 0) then
-                w%home(var) = here
-            else
-                w%home(var) = common_block(w%f, w%home(var), here)
-            end if
-            ! The caller reads arguments after the last statement.
-            if (w%f%var(var)%class /= V_LOCAL) w%home(var) = 1
-        end subroutine use_it
-
-    end subroutine find_homes
-
-    pure integer function common_block(f, a, b) result(c)
-        type(flat_t), intent(in) :: f
-        integer, intent(in) :: a, b
-        integer :: d
-
-        c = a
-        do while (c > 0)
-            d = b
-            do while (d > 0 .and. d /= c)
-                d = f%block(d)%parent
-            end do
-            if (d == c) return
-            c = f%block(c)%parent
-        end do
-    end function common_block
-
     integer function mask_variable(w, name) result(var)
         type(writer_t), intent(inout) :: w
         character(*), intent(in) :: name
@@ -773,7 +803,6 @@ contains
         var = new_var(w%f, name, TY_BOOL, V_LOCAL)
         if (var > size(w%segment_of)) then
             w%segment_of = [w%segment_of, spread(0, 1, var)]
-            w%home = [w%home, spread(0, 1, var)]
         end if
     end function mask_variable
 
@@ -793,7 +822,7 @@ contains
             call b%reset()
             select case (s%what)
             case (S_SET)
-                call lanes_set(w, block_id, s, mask)
+                call lanes_set(w, s, mask)
             case (S_IF)
                 call put_expr(w, b, s%e, mask)
                 cond = b%str()
@@ -828,10 +857,12 @@ contains
                     if (item == mask) cycle
                     call lane_line(w, item//' = iand('//item//', not('//mask//'))')
                 end do
-                call lane_line(w, mask//' = 0')
+                ! An EXIT ends its block, whose own mask nothing reads any more.
+                if (index(','//leaving//',', ','//mask//',') == 1) &
+                    call lane_line(w, mask//' = 0')
             case (S_CALL)
                 call close_segment(w)
-                call scalar_line(w, 'call '//call_text(w, s%var))
+                call scalar_line(w, 'call '//call_text(w, s%var, mask))
                 call close_segment(w)
             case (S_SPLINE)
                 call close_segment(w)
@@ -865,8 +896,8 @@ contains
             mine = '#'//number(var)//';'
             call lane_line(w, mine//' = '//taken)
             if (block_weight(w%f, id) > LONG_BRANCH) then
-                call any_lane(w, mine)
-                call scalar_line(w, 'if (some /= 0) then')
+                call close_segment(w)
+                call scalar_line(w, 'if (any_lane('//mine//')) then')
                 call inner_block(id, mine, leaving//','//mine)
                 call scalar_line(w, 'end if')
                 call close_segment(w)
@@ -878,39 +909,43 @@ contains
     end subroutine lanes_block
 
     !> name(arguments) of call `id`, where a variable stands for all lanes.
-    function call_text(w, id) result(text)
+    function call_text(w, id, mask) result(text)
         type(writer_t), intent(in) :: w
         integer, intent(in) :: id
+        character(*), intent(in) :: mask
         character(:), allocatable :: text
-        integer :: k
+        integer :: k, i
 
         associate (c => w%f%call(id))
-            text = c%name//'('
+            text = ''
+            if (c%masked) then
+                text = ', '//mask
+                if (len(mask) == 0) text = ', spread(-1_int32, 1, lanes)'
+            end if
             do k = 1, size(c%whole)
-                if (k > 1) text = text//', '
+                text = text//', '
                 if (c%whole(k) > 0) then
                     text = text//w%f%args(c%whole(k))%name
-                else
-                    text = text//'#'//number(c%scalar(k))//';'
+                    cycle
                 end if
+                associate (v => w%f%var(c%scalar(k)))
+                    if (v%class /= V_ARGUMENT) then
+                        text = text//'#'//number(c%scalar(k))//';'
+                        cycle
+                    end if
+                    text = text//w%f%args(v%arg)%name
+                    if (len(v%member) > 0) text = text//'%'//v%member
+                    if (v%rank == 0) cycle
+                    text = text//'(:'
+                    do i = 1, v%rank
+                        text = text//', '//number(v%subscript(i))
+                    end do
+                    text = text//')'
+                end associate
             end do
-            text = text//')'
+            text = c%name//'('//text(3:)//')'
         end associate
     end function call_text
-
-    !> some /= 0 if mask is set in any lane.
-    subroutine any_lane(w, mask)
-        type(writer_t), intent(inout) :: w
-        character(*), intent(in) :: mask
-
-        call close_segment(w)
-        call scalar_line(w, 'some = 0')
-        call scalar_line(w, '!$omp simd simdlen(lanes) reduction(ior: some)')
-        call scalar_line(w, 'do lane = 1, lanes')
-        call note_uses(w, mask, -1)
-        call scalar_line(w, '    some = ior(some, '//lane_of(w, mask)//')')
-        call scalar_line(w, 'end do')
-    end subroutine any_lane
 
     !> A variable of the lanes in a line outside of the segments.
     function lane_of(w, mask) result(text)
@@ -943,9 +978,8 @@ contains
 
     end function is_uniform
 
-    subroutine lanes_set(w, block_id, s, mask)
+    subroutine lanes_set(w, s, mask)
         type(writer_t), intent(inout) :: w
-        integer, intent(in) :: block_id
         type(stmt_t), intent(in) :: s
         character(*), intent(in) :: mask
         type(buffer_t) :: b
@@ -956,7 +990,7 @@ contains
             call put_expr(w, b, s%e, '')
             call note_uses(w, name//b%str(), -1)
             call w%segments(w%n)%ahead%line(repeat('    ', w%indent)//name//' = '//b%str())
-        else if (len(mask) == 0 .or. w%home(s%var) == block_id) then
+        else if (len(mask) == 0 .or. s%free) then
             call put_expr(w, b, s%e, mask)
             call lane_line(w, name//' = '//b%str())
         else
@@ -990,8 +1024,7 @@ contains
         end if
         w%indent = w%indent + 1
         call force_segment(w)
-        call any_lane(w, mine)
-        call scalar_line(w, 'if (some == 0) exit')
+        call scalar_line(w, 'if (.not. any_lane('//mine//')) exit')
         call force_segment(w)
         call lanes_block(w, s%b1, mine, mine)
         w%indent = w%indent - 1
@@ -1448,11 +1481,12 @@ contains
         character(:), allocatable :: line
         integer :: k, ty, count
 
-        w%f = f
+        call optimize_program(f, .false., w%f)
         w%dialect = DEVICE
         w%indent = 1
-        allocate (w%segments(0), w%segment_of(f%n_var), w%home(0))
+        allocate (w%segments(0), w%segment_of(w%f%n_var))
         w%segment_of = 0
+        call find_tables(w%f)
         call device_block(w, 1, text)
         line = trim(merge('FG_OUTLINE', 'FG_DEVICE ', f%out_of_line))//' void '//f%name//'('
         do k = 1, size(f%args)
@@ -1479,12 +1513,12 @@ contains
         do ty = TY_SP, TY_BOOL
             line = ''
             count = 0
-            do k = 1, f%n_var
-                if (f%var(k)%class /= V_LOCAL .or. f%var(k)%ty /= ty) cycle
-                if (w%segment_of(k) == 0) cycle
+            do k = 1, w%f%n_var
+                if (w%f%var(k)%class /= V_LOCAL .or. w%f%var(k)%ty /= ty) cycle
+                if (w%segment_of(k) == 0 .or. w%f%var(k)%constant) cycle
                 if (count > 0) line = line//', '
                 count = count + 1
-                line = line//f%var(k)%name
+                line = line//w%f%var(k)%name
                 if (len(line) > 80) then
                     call b%line('  '//type_text(w, ty)//' '//line//';')
                     line = ''
@@ -1495,7 +1529,7 @@ contains
         end do
         call b%put(resolved(w, text%str(), .false.))
         call b%line('}')
-        source = b%str()
+        source = wrap_c_source(b%str())
     end subroutine emit_program_device
 
     recursive subroutine device_block(w, block_id, b)
@@ -1511,7 +1545,10 @@ contains
             s = w%f%stmt(w%f%block(block_id)%stmts(i))
             select case (s%what)
             case (S_SET)
-                call b%put(pad//'#'//number(s%var)//'; = ')
+                call b%put(pad)
+                if (w%f%var(s%var)%constant) &
+                    call b%put('const '//type_text(w, w%f%var(s%var)%ty)//' ')
+                call b%put('#'//number(s%var)//'; = ')
                 call put_expr(w, b, s%e, '')
                 call b%line(';')
             case (S_IF)
@@ -1549,8 +1586,9 @@ contains
                 call b%line(pad//'{')
                 arguments = ''
                 associate (c => w%f%call(s%var))
+                    if (c%masked) arguments = 'true'
                     do k = 1, size(c%whole)
-                        if (k > 1) arguments = arguments//', '
+                        if (len(arguments) > 0) arguments = arguments//', '
                         if (c%whole(k) == 0) then
                             arguments = arguments//'#'//number(c%scalar(k))//';'
                         else if (c%written(k)) then
