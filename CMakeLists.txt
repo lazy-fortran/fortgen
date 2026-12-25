@@ -166,10 +166,13 @@ if(FORTGEN_BUILD_TESTING)
             ${steps_dir}
         DEPENDS generate_steps ${CMAKE_CURRENT_SOURCE_DIR}/test/program/steps.f90
         VERBATIM)
+    # Templates, because other build tools compile every source below test/.
+    configure_file(test/program/test_steps.f90.in ${steps_dir}/test_steps.f90 COPYONLY)
+    configure_file(test/program/steps_host.cpp.in ${steps_dir}/steps_host.cpp COPYONLY)
     add_executable(test_steps test/program/bspline_reference.f90
-        test/program/steps.f90 test/program/test_steps.f90
-        test/program/steps_host.cpp ${steps_files})
-    set_source_files_properties(test/program/test_steps.f90 test/program/steps_host.cpp
+        test/program/steps.f90 ${steps_dir}/test_steps.f90
+        ${steps_dir}/steps_host.cpp ${steps_files})
+    set_source_files_properties(${steps_dir}/test_steps.f90 ${steps_dir}/steps_host.cpp
         PROPERTIES OBJECT_DEPENDS "${steps_files}")
     target_include_directories(test_steps PRIVATE ${steps_dir})
     target_compile_features(test_steps PRIVATE cxx_std_17)
