@@ -50,6 +50,12 @@ program generate_steps
         'b = 0.5*sqrt(d)'//NL//'c = 0.0'//NL//'end if'//NL//'end subroutine f')
     call require(count_of(text, 'sqrt(') == 1, 'one square root is computed twice:'//NL//text)
 
+    ! A long loop is written once, unless its counter is a subscript.
+    call require(count_of(long_loop('merge(0.5, 1.0, k < 3)'), 'for (') == 1, &
+        'a long loop has a copy per turn')
+    call require(count_of(long_loop('w(k)'), 'for (') == 0, &
+        'a loop over a subscript stays')
+
 contains
 
     subroutine put_type(name, for_lanes)
@@ -119,6 +125,21 @@ contains
         if (.not. ok) return
         call emit_program_device(parts(size(parts)), text)
     end function device_code
+
+    !> 200 dependent sums in each of three turns, with a factor that depends on the turn.
+    function long_loop(factor) result(text)
+        character(*), intent(in) :: factor
+        character(:), allocatable :: text
+        integer :: i
+
+        text = 'subroutine f(a, w, b)'//NL//'real(sp), intent(in) :: a, w(3)'//NL// &
+            'real(sp), intent(out) :: b'//NL//'integer :: k'//NL//'b = a'//NL// &
+            'do k = 1, 3'//NL
+        do i = 1, 200
+            text = text//'b = b*a + '//factor//NL
+        end do
+        text = device_code(text//'end do'//NL//'end subroutine f')
+    end function long_loop
 
     integer function count_of(text, word) result(n)
         character(*), intent(in) :: text, word

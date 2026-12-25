@@ -629,6 +629,7 @@ contains
             e = value(w, s%e, r)
             e2 = value(w, s%e2, r)
             counter = add_var(w, TY_I4, V_COUNTER)
+            w%g%var(counter)%name = w%f%var(s%var)%name
             w%name(counter)%region = body
             w%g%var(counter)%uniform = .true.
             w%now(s%var) = var_expr(w%g, counter)
@@ -2041,7 +2042,6 @@ contains
                 if (v%array > 0) cycle
                 base = trim(v%name)
                 if (len(base) > LONG_NAME .and. k > w%n_old) base = ''
-                if (v%class == V_COUNTER) base = 'turn'
                 if (len(base) == 0) then
                     do
                         others = others + 1

@@ -29,8 +29,11 @@ module fortgen_program_flatten
 
     integer, parameter :: MAX_RANK = 3
     !> Statements from which a repeated procedure becomes a part, and a repeated formula
-    !> a leaf.
-    integer, parameter :: LONG_PROCEDURE = 100, LONG_LEAF = 12
+    !> a leaf, and with which the body of a loop is long.
+    integer, parameter :: LONG_PROCEDURE = 100, LONG_LEAF = 12, LONG_BODY = 150
+    !> Intrinsic functions that take the counter of a loop as a variable.
+    character(5), parameter :: PLAIN(7) = [character(5) :: 'abs', 'int', 'max', 'merge', &
+        'min', 'mod', 'real']
     !> The key of a leaf starts with this, that of a part with the name of a procedure.
     character, parameter :: LEAF = '='
 
@@ -70,6 +73,8 @@ module fortgen_program_flatten
         type(str_t), allocatable :: key(:), part_key(:)
         integer, allocatable :: calls(:), length(:)
         type(flat_t), allocatable :: parts(:)
+        !> Loops over constant bounds whose bodies are too long for a copy per turn.
+        integer, allocatable :: long_loops(:)
         logical :: counting = .true.
     end type state_t
 
@@ -96,7 +101,7 @@ contains
 
         call start(blank, p, instance)
         allocate (blank%key(0), blank%part_key(0), blank%calls(0), blank%length(0))
-        allocate (blank%parts(0))
+        allocate (blank%parts(0), blank%long_loops(0))
         s = blank
         call flatten_instance(s)
         do while (s%ok)
@@ -105,6 +110,7 @@ contains
             blank%key = pack(s%key, s%calls > 1 .and. s%length >= long)
             blank%length = pack(s%length, s%calls > 1 .and. s%length >= long)
             blank%calls = 0*blank%length
+            blank%long_loops = s%long_loops
             blank%counting = .false.
             s = blank
             call flatten_instance(s)
@@ -1203,7 +1209,35 @@ contains
         end do
     end function has_exit
 
-    !> A loop over constant bounds without EXIT becomes one copy of its body per turn.
+    !> Whether the list of nodes has the counter `name` in a subscript, an argument or a
+    !> bound, where its value has to be known. With `inside` any use counts.
+    recursive logical function fixes(s, first, name, inside) result(found)
+        type(state_t), intent(in) :: s
+        integer, intent(in) :: first
+        character(*), intent(in) :: name
+        logical, intent(in) :: inside
+        integer :: node
+        logical :: within, computed
+
+        found = .false.
+        node = first
+        do while (node > 0 .and. .not. found)
+            associate (n => s%p%nodes(node))
+                if (n%what == N_NAME) found = inside .and. n%name == name
+                computed = .false.
+                if (n%what == N_REF) computed = any(s%p%nodes(n%a)%name == PLAIN)
+                within = inside .or. (n%what == N_REF .and. .not. computed) .or. &
+                    n%what == N_CALL .or. n%what == N_DO
+                if (.not. found) found = fixes(s, n%a, name, within)
+                if (.not. found) found = fixes(s, n%b, name, within)
+                if (.not. found) found = fixes(s, n%c, name, inside)
+                node = n%next
+            end associate
+        end do
+    end function fixes
+
+    !> A loop over constant bounds without EXIT becomes one copy of its body per turn,
+    !> unless the body is long and works with a counter that varies.
     recursive subroutine loop(s, scope, node)
         type(state_t), intent(inout) :: s
         type(scope_t), intent(inout) :: scope
@@ -1212,7 +1246,7 @@ contains
         type(entity_t) :: counter
         type(value_t) :: lo, hi, cond
         type(node_t) :: n
-        integer :: i, body, outer, var, unused, leave
+        integer :: i, body, outer, var, unused, leave, start
         logical :: unrolled
 
         n = s%p%nodes(node)
@@ -1239,14 +1273,20 @@ contains
         counter%type = ''
         counter%ty = TY_I4
         unrolled = is_constant(s%f, lo%elem(1)) .and. is_constant(s%f, hi%elem(1)) .and. &
-            .not. has_exit(s, n%c)
+            .not. has_exit(s, n%c) .and. .not. any(s%long_loops == node)
         if (unrolled) then
+            start = s%f%n_stmt
             do i = int(s%f%expr(lo%elem(1))%ival), int(s%f%expr(hi%elem(1))%ival)
                 counter%elem = [int_literal(s%f, int(i, int64), TY_I4)]
                 inner = scope
                 call declare(inner, counter)
                 call run(s, inner, n%c)
                 if (.not. s%ok) return
+                if (s%counting .and. s%f%n_stmt - start >= LONG_BODY .and. &
+                    .not. fixes(s, n%c, n%name, .false.)) then
+                    s%long_loops = [s%long_loops, node]
+                    return
+                end if
             end do
         else
             var = new_var(s%f, n%name, TY_I4, V_COUNTER)
@@ -1705,6 +1745,7 @@ contains
         t%length = s%length
         t%part_key = s%part_key
         t%parts = s%parts
+        t%long_loops = s%long_loops
         t%counting = .false.
         e = inner%names(lookup(inner, chars(q%args(1))))
         kind = trim(KINDS(e%ty))
@@ -1823,6 +1864,7 @@ contains
         t%length = s%length
         t%part_key = s%part_key
         t%parts = s%parts
+        t%long_loops = s%long_loops
         t%counting = .false.
         call start_code(t, chars(s%instance%name)//'_'//q%name//'_'// &
             chars(str(size(s%parts) + 1)))

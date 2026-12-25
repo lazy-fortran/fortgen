@@ -137,7 +137,7 @@ contains
         real(sp) :: kicked
         real(dp) :: held
         integer(i8) :: seed
-        integer :: turn, cell, j
+        integer :: turn, cell, j, stage
 
         good = .false.
         cell = int(s%x(1)*real(t%row_count, dp)/200.0_dp + 0.5_dp*real(t%row_count, dp))
@@ -168,10 +168,13 @@ contains
                     exit
                 end if
             end do
-            call evaluate(2 - kind, 2 + kind, t, s%x, y, dy, bend)
-            v = dy(:, 1) + root
             held = s%x(2)
-            s%x(2) = s%x(2) + real(y(1), dp)*0.125_dp
+            ! Too long for a copy per turn, so the loop stays.
+            do stage = 1, 3
+                call evaluate(2 - kind, 2 + kind, t, s%x, y, dy, bend)
+                s%x(2) = s%x(2) + real(merge(0.5_wp, 1.0_wp, stage < 3)*y(1), dp)*0.125_dp
+            end do
+            v = dy(:, 1) + root
             if (kind == CURVED) s%x(3) = s%x(3) - real(bend, dp)*0.01_dp
             if (kind == PLAIN) s%x(3) = s%x(3) + real(sqrt(square(y(2 - kind)) + 1.0_wp), dp)
             rate = 0.25_wp*low
