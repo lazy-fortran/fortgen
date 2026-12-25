@@ -13,10 +13,15 @@ module fortgen_program_flatten
 
     !> What to make of a procedure: the name of the result, the values of the arguments
     !> known now as `name=value`, the arguments that all lanes share, and kinds that
-    !> replace those of the program as `wp=dp`.
+    !> replace those of the program as `wp=dp`. A procedure in `external` as `name=result`
+    !> is not inlined: the code calls its instance `result`, without the arguments that
+    !> are constant. In a vector register that call is made for all lanes, so the
+    !> procedure needs an argument that tells which ones take part.
     type :: instance_t
         type(str_t) :: name, procedure
-        type(str_t), allocatable :: bind(:), uniform(:), kinds(:)
+        type(str_t), allocatable :: bind(:), uniform(:), kinds(:), external(:)
+        !> The compiler of a device shall not inline the calls of a rare branch.
+        logical :: out_of_line = .false.
     end type instance_t
 
     integer, parameter :: MAX_RANK = 3
@@ -72,8 +77,10 @@ contains
         if (.not. allocated(s%instance%bind)) allocate (s%instance%bind(0))
         if (.not. allocated(s%instance%uniform)) allocate (s%instance%uniform(0))
         if (.not. allocated(s%instance%kinds)) allocate (s%instance%kinds(0))
-        allocate (s%f%spline(0), s%f%args(0), s%global%names(0), scope%names(0))
+        if (.not. allocated(s%instance%external)) allocate (s%instance%external(0))
+        allocate (s%f%call(0), s%f%spline(0), s%f%args(0), s%global%names(0), scope%names(0))
         s%f%name = chars(instance%name)
+        s%f%out_of_line = instance%out_of_line
         s%here = new_block(s%f, 0, .false.)
         proc = procedure_index(s, chars(instance%procedure))
         if (proc == 0) call fail(s, 0, 'no procedure "'//chars(instance%procedure)//'"')
@@ -923,7 +930,9 @@ contains
                 call assign(s, scope, node)
             case (N_CALL)
                 proc = procedure_index(s, n%name)
-                if (proc > 0) then
+                if (len(external_name(s, n%name)) > 0) then
+                    call external_call(s, scope, proc, node)
+                else if (proc > 0) then
                     call inline(s, scope, proc, n%a, node, nothing)
                 else if (n%name == 'bspline_sums') then
                     call spline(s, scope, node)
@@ -965,6 +974,75 @@ contains
             node = n%next
         end do
     end subroutine run
+
+    !> The instance that a call of `name` goes to, empty if the call is inlined.
+    function external_name(s, name) result(text)
+        type(state_t), intent(in) :: s
+        character(*), intent(in) :: name
+        character(:), allocatable :: text
+        integer :: k
+
+        do k = 1, size(s%instance%external)
+            text = chars(s%instance%external(k))
+            if (text(:index(text, '=') - 1) /= name) cycle
+            text = text(index(text, '=') + 1:)
+            return
+        end do
+        text = ''
+    end function external_name
+
+    subroutine external_call(s, scope, proc, node)
+        type(state_t), intent(inout) :: s
+        type(scope_t), intent(in) :: scope
+        integer, intent(in) :: proc, node
+        type(call_t) :: c
+        type(entity_t) :: actual
+        integer :: kid, position, index, d, whole, var, unused
+
+        if (proc == 0) then
+            call fail(s, node, 'unknown subroutine "'//s%p%nodes(node)%name//'"')
+            return
+        end if
+        allocate (c%whole(0), c%scalar(0), c%written(0))
+        c%name = external_name(s, s%p%nodes(node)%name)
+        kid = s%p%nodes(node)%a
+        position = 0
+        do while (kid > 0)
+            position = position + 1
+            if (.not. is_designator(s, scope, kid)) then
+                call fail(s, node, 'an external call takes variables in order')
+                return
+            end if
+            call refer(s, scope, kid, actual, index)
+            if (.not. s%ok) return
+            kid = s%p%nodes(kid)%next
+            whole = 0
+            var = 0
+            if (allocated(actual%member)) then
+                do whole = size(s%f%args), 1, -1
+                    if (s%f%args(whole)%name == actual%name) exit
+                end do
+                if (whole == 0) then
+                    call fail(s, node, '"'//actual%name//'" is not an argument')
+                    return
+                end if
+            else if (actual%rank > 0 .or. index > 0) then
+                call fail(s, node, 'an external call takes scalars and derived types')
+                return
+            else if (is_constant(s%f, actual%elem(1))) then
+                cycle
+            else
+                var = s%f%expr(actual%elem(1))%var
+            end if
+            d = declaration(s%p%procedures(proc), &
+                chars(s%p%procedures(proc)%args(position)))
+            c%whole = [c%whole, whole]
+            c%scalar = [c%scalar, var]
+            c%written = [c%written, s%p%procedures(proc)%decls(d)%intent /= 'in']
+        end do
+        s%f%call = [s%f%call, c]
+        unused = new_stmt(s%f, s%here, S_CALL, var=size(s%f%call))
+    end subroutine external_call
 
     subroutine assign(s, scope, node)
         type(state_t), intent(inout) :: s

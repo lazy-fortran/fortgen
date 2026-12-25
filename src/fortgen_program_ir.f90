@@ -6,7 +6,8 @@ module fortgen_program_ir
     implicit none
     private
 
-    public :: expr_t, var_t, stmt_t, block_t, spline_t, argument_t, flat_t
+    public :: expr_t, var_t, stmt_t, block_t, spline_t, argument_t, &
+        call_t, flat_t
     public :: new_expr, new_var, new_stmt, new_block, real_literal, int_literal, &
         bool_literal, binary, unary, select_expr, cast_expr, load_expr, var_expr, &
         is_constant, is_real, mark_uniform, remove_unused, block_weight, &
@@ -22,7 +23,8 @@ module fortgen_program_ir
         OP_IAND = 27, OP_IOR = 28, OP_IEOR = 29, OP_SHIFTL = 30, OP_SHIFTR = 31, &
         OP_BITS = 32, OP_FROM_BITS = 33, OP_AINT = 34
     integer, parameter, public :: V_LOCAL = 1, V_ARGUMENT = 2, V_TABLE = 3, V_COUNTER = 4
-    integer, parameter, public :: S_SET = 1, S_IF = 2, S_LOOP = 3, S_EXIT = 4, S_SPLINE = 5
+    integer, parameter, public :: S_SET = 1, S_IF = 2, S_LOOP = 3, S_EXIT = 4, S_SPLINE = 5, &
+        S_CALL = 6
 
     !> a, b, c are operands, var the variable or the table of a load.
     type :: expr_t
@@ -42,7 +44,7 @@ module fortgen_program_ir
     end type var_t
 
     !> S_SET var = e. S_IF e then block b1 else b2. S_LOOP var = e, e2 over b1, or without
-    !> a counter. S_SPLINE number `var` in the list of splines.
+    !> a counter. S_SPLINE and S_CALL number `var` in the list of splines or calls.
     type :: stmt_t
         integer :: what = 0, var = 0, e = 0, e2 = 0, b1 = 0, b2 = 0
     end type stmt_t
@@ -63,6 +65,14 @@ module fortgen_program_ir
         integer, allocatable :: w(:, :, :), sums(:, :)
     end type spline_t
 
+    !> A call of another instance. An argument is the argument whole(k) of this one, or
+    !> the variable scalar(k), which the callee sets if written(k).
+    type :: call_t
+        character(:), allocatable :: name
+        integer, allocatable :: whole(:), scalar(:)
+        logical, allocatable :: written(:)
+    end type call_t
+
     type :: argument_t
         character(:), allocatable :: name, type
         integer :: ty = TY_NONE
@@ -71,12 +81,14 @@ module fortgen_program_ir
 
     type :: flat_t
         character(:), allocatable :: name
+        logical :: out_of_line = .false.
         type(argument_t), allocatable :: args(:)
         type(expr_t), allocatable :: expr(:)
         type(var_t), allocatable :: var(:)
         type(stmt_t), allocatable :: stmt(:)
         type(block_t), allocatable :: block(:)
         type(spline_t), allocatable :: spline(:)
+        type(call_t), allocatable :: call(:)
         integer :: n_expr = 0, n_var = 0, n_stmt = 0, n_block = 0
     end type flat_t
 
@@ -470,7 +482,8 @@ contains
             associate (s => f%stmt(f%block(b)%stmts(k)))
                 w = w + expr_weight(f, s%e) + expr_weight(f, s%e2) + &
                     block_weight(f, s%b1) + block_weight(f, s%b2)
-                if (s%what == S_SPLINE .or. s%what == S_LOOP) w = w + 1000
+                if (s%what == S_SPLINE .or. s%what == S_LOOP .or. s%what == S_CALL) &
+                    w = w + 1000
             end associate
         end do
     end function block_weight
@@ -501,6 +514,11 @@ contains
         end do
         do k = 1, size(f%spline)
             f%var(pack(f%spline(k)%sums, f%spline(k)%sums > 0))%uniform = .false.
+        end do
+        do k = 1, size(f%call)
+            associate (c => f%call(k))
+                f%var(pack(c%scalar, c%scalar > 0 .and. c%written))%uniform = .false.
+            end associate
         end do
         do
             changed = .false.
@@ -586,6 +604,16 @@ contains
                                 do j = 1, p%nq
                                     f%var(p%sums(j, k))%sets = f%var(p%sums(j, k))%sets + 1
                                 end do
+                            end do
+                        end associate
+                    end if
+                    if (s%what == S_CALL) then
+                        associate (c => f%call(s%var))
+                            do k = 1, size(c%scalar)
+                                if (c%scalar(k) == 0) cycle
+                                call read_it(c%scalar(k))
+                                if (c%written(k)) f%var(c%scalar(k))%sets = &
+                                    f%var(c%scalar(k))%sets + 1
                             end do
                         end associate
                     end if

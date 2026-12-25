@@ -541,7 +541,7 @@ contains
             end associate
         end do
         do k = 1, size(f%spline)
-            call spline_declarations(f%spline(k), k, b)
+            call spline_declarations(f%spline(k), k, spline_type(f, k), b)
         end do
         call b%line('        integer :: lane, some')
         call b%line('')
@@ -715,6 +715,13 @@ contains
                             end do
                         end associate
                     end if
+                    if (s%what == S_CALL) then
+                        associate (c => w%f%call(s%var))
+                            do k = 1, size(c%scalar)
+                                if (c%scalar(k) > 0) call use_it(c%scalar(k))
+                            end do
+                        end associate
+                    end if
                     call visit(s%b1)
                     call visit(s%b2)
                 end associate
@@ -814,6 +821,10 @@ contains
                     call lane_line(w, item//' = iand('//item//', not('//mask//'))')
                 end do
                 call lane_line(w, mask//' = 0')
+            case (S_CALL)
+                call close_segment(w)
+                call scalar_line(w, 'call '//call_text(w, s%var))
+                call close_segment(w)
             case (S_SPLINE)
                 call close_segment(w)
                 call lanes_spline(w, s%var, mask)
@@ -857,6 +868,27 @@ contains
         end subroutine branch
 
     end subroutine lanes_block
+
+    !> name(arguments) of call `id`, where a variable stands for all lanes.
+    function call_text(w, id) result(text)
+        type(writer_t), intent(in) :: w
+        integer, intent(in) :: id
+        character(:), allocatable :: text
+        integer :: k
+
+        associate (c => w%f%call(id))
+            text = c%name//'('
+            do k = 1, size(c%whole)
+                if (k > 1) text = text//', '
+                if (c%whole(k) > 0) then
+                    text = text//w%f%args(c%whole(k))%name
+                else
+                    text = text//'#'//number(c%scalar(k))//';'
+                end if
+            end do
+            text = text//')'
+        end associate
+    end function call_text
 
     !> some /= 0 if mask is set in any lane.
     subroutine any_lane(w, mask)
@@ -976,11 +1008,11 @@ contains
         angle_column = COLUMN(m)
     end function angle_column
 
-    subroutine spline_declarations(p, id, b)
+    subroutine spline_declarations(p, id, ty, b)
         type(spline_t), intent(in) :: p
-        integer, intent(in) :: id
+        integer, intent(in) :: id, ty
         type(buffer_t), intent(inout) :: b
-        character(:), allocatable :: n, rows, line
+        character(:), allocatable :: n, rows, line, kind
         integer :: i, d
 
         n = number(id)
@@ -988,7 +1020,8 @@ contains
         ! Whole registers, so that the loops over a row have no remainder.
         call b%line('        integer, parameter :: row'//n//' = (('//rows// &
             ' + lanes - 1)/lanes)*lanes')
-        call b%line('        real(sp) :: line'//n//'(row'//n//', '//number(p%orders)// &
+        kind = 'real('//kind_text(ty)//') :: '
+        call b%line('        '//kind//'line'//n//'(row'//n//', '//number(p%orders)// &
             ', '//number(p%n)//'), plane'//n//'(row'//n//', '//columns(p)//', lanes), across'// &
             n//'(lanes, '//rows//', '//columns(p)//')')
         line = ''
@@ -998,7 +1031,7 @@ contains
                 line = line//weight_name(id, d, i)
             end do
         end do
-        call b%line('        real(sp) :: '//line)
+        call b%line('        '//kind//line)
         line = ''
         do i = 1, p%n
             if (i > 1) line = line//', '
@@ -1007,6 +1040,13 @@ contains
         call b%line('        integer(i8) :: corner'//n//', '//line)
         call b%line('        integer :: j'//n//', m'//n)
     end subroutine spline_declarations
+
+    pure integer function spline_type(f, id) result(ty)
+        type(flat_t), intent(in) :: f
+        integer, intent(in) :: id
+
+        ty = f%var(f%spline(id)%sums(1, 1))%ty
+    end function spline_type
 
     pure function columns(p) result(text)
         type(spline_t), intent(in) :: p
@@ -1172,7 +1212,7 @@ contains
         allocate (w%segments(0), w%segment_of(f%n_var), w%home(0))
         w%segment_of = 0
         call device_block(w, 1, text)
-        line = 'FG_DEVICE void '//f%name//'('
+        line = trim(merge('FG_OUTLINE', 'FG_DEVICE ', f%out_of_line))//' void '//f%name//'('
         do k = 1, size(f%args)
             associate (a => f%args(k))
                 if (k > 1) line = line//', '
@@ -1221,8 +1261,8 @@ contains
         integer, intent(in) :: block_id
         type(buffer_t), intent(inout) :: b
         type(stmt_t) :: s
-        character(:), allocatable :: pad, counter
-        integer :: i
+        character(:), allocatable :: pad, counter, arguments
+        integer :: i, k
 
         pad = repeat('  ', w%indent)
         do i = 1, w%f%block(block_id)%n
@@ -1261,6 +1301,35 @@ contains
                 call b%line(pad//'}')
             case (S_EXIT)
                 call b%line(pad//'break;')
+            case (S_CALL)
+                ! A structure whose address leaves the function would stay in memory, so
+                ! the callee works on a copy.
+                call b%line(pad//'{')
+                arguments = ''
+                associate (c => w%f%call(s%var))
+                    do k = 1, size(c%whole)
+                        if (k > 1) arguments = arguments//', '
+                        if (c%whole(k) == 0) then
+                            arguments = arguments//'#'//number(c%scalar(k))//';'
+                        else if (c%written(k)) then
+                            associate (a => w%f%args(c%whole(k)))
+                                call b%line(pad//'  '//a%type//' '//a%name//'_copy = '// &
+                                    a%name//';')
+                                arguments = arguments//a%name//'_copy'
+                            end associate
+                        else
+                            arguments = arguments//w%f%args(c%whole(k))%name
+                        end if
+                    end do
+                    call b%line(pad//'  '//c%name//'('//arguments//');')
+                    do k = 1, size(c%whole)
+                        if (c%whole(k) == 0 .or. .not. c%written(k)) cycle
+                        associate (a => w%f%args(c%whole(k)))
+                            call b%line(pad//'  '//a%name//' = '//a%name//'_copy;')
+                        end associate
+                    end do
+                end associate
+                call b%line(pad//'}')
             case (S_SPLINE)
                 call device_spline(w, s%var, b)
             end select
@@ -1272,17 +1341,20 @@ contains
         type(writer_t), intent(in) :: w
         integer, intent(in) :: id
         type(buffer_t), intent(inout) :: b
-        character(:), allocatable :: pad, n, nq, line
+        character(:), allocatable :: pad, n, nq, line, real, term
+        logical :: single
         integer :: x, d, i, q, m, planes
 
         pad = repeat('  ', w%indent)
         associate (p => w%f%spline(id))
             n = number(p%n)
             nq = number(p%nq)
+            real = type_text(w, spline_type(w%f, id))
+            single = spline_type(w%f, id) == TY_SP
             planes = merge(6, 3, p%orders == 3)
             call b%line(pad//'{')
             do x = 1, 3
-                line = pad//'  const float w'//number(x)//'['//number(p%orders)//']['//n// &
+                line = pad//'  const '//real//' w'//number(x)//'['//number(p%orders)//']['//n// &
                     '] = {'
                 do d = 1, p%orders
                     if (d > 1) line = line//', '
@@ -1295,9 +1367,9 @@ contains
                 end do
                 call b%line(line//'};')
             end do
-            call b%line(pad//'  float sum['//nq//']['//number(p%results)//'] = {};')
+            call b%line(pad//'  '//real//' sum['//nq//']['//number(p%results)//'] = {};')
             call b%line(pad//'  FG_UNROLL for (int k = 0; k < '//n//'; ++k) {')
-            call b%line(pad//'    float a['//nq//']['//number(planes)//'] = {};')
+            call b%line(pad//'    '//real//' a['//nq//']['//number(planes)//'] = {};')
             call b%line(pad//'    FG_UNROLL for (int j = 0; j < '//n//'; ++j) {')
             call b%line(pad//'      float c['//number(p%n*p%nq)//'];')
             call b%line(pad//'      fg_load<'//number(p%n*p%nq)//'>(#'// &
@@ -1305,27 +1377,28 @@ contains
                 number(p%stride3)//'; + j * #'//number(p%stride2)//';, c);')
             call b%line(pad//'      FG_UNROLL for (int q = 0; q < '//nq//'; ++q) {')
             do d = 1, p%orders
-                line = pad//'        const float b'//number(d - 1)//' = '
-                do i = 2, p%n
-                    line = line//'fma(w1['//number(d - 1)//']['//number(i - 1)//'], c['// &
-                        number(i - 1)//' * '//nq//' + q], '
+                line = pad//'        const '//real//' b'//number(d - 1)//' = '
+                term = 'w1['//number(d - 1)//'][0] * c[q]'
+                do i = p%n, 2, -1
+                    term = fused('w1['//number(d - 1)//']['//number(i - 1)//']', 'c['// &
+                        number(i - 1)//' * '//nq//' + q]', term)
                 end do
-                line = line//'w1['//number(d - 1)//'][0] * c[q]'//repeat(')', p%n - 1)
+                line = line//term
                 call b%line(line//';')
             end do
             ! Sums over a plane of x_1 and x_2 with the orders 00 10 01 20 11 02.
             do m = 1, planes
-                call b%line(pad//'        a[q]['//number(m - 1)//'] = fma(w2['// &
-                    number(third_order(m))//'][j], b'//number(second_order(m))// &
-                    ', a[q]['//number(m - 1)//']);')
+                call b%line(pad//'        a[q]['//number(m - 1)//'] = '//fused('w2['// &
+                    number(third_order(m))//'][j]', 'b'//number(second_order(m)), &
+                    'a[q]['//number(m - 1)//']')//';')
             end do
             call b%line(pad//'      }')
             call b%line(pad//'    }')
             call b%line(pad//'    FG_UNROLL for (int q = 0; q < '//nq//'; ++q) {')
             do m = 1, p%results
-                call b%line(pad//'      sum[q]['//number(m - 1)//'] = fma(w3['// &
-                    number(phi_order(m))//'][k], a[q]['//number(plane_column(m) - 1)// &
-                    '], sum[q]['//number(m - 1)//']);')
+                call b%line(pad//'      sum[q]['//number(m - 1)//'] = '//fused('w3['// &
+                    number(phi_order(m))//'][k]', 'a[q]['//number(plane_column(m) - 1)// &
+                    ']', 'sum[q]['//number(m - 1)//']')//';')
             end do
             call b%line(pad//'    }')
             call b%line(pad//'  }')
@@ -1338,6 +1411,21 @@ contains
             end do
             call b%line(pad//'}')
         end associate
+
+    contains
+
+        !> a*b + c, which only single precision has as a function on every device.
+        function fused(a, b, c) result(text)
+            character(*), intent(in) :: a, b, c
+            character(:), allocatable :: text
+
+            if (single) then
+                text = 'fma('//a//', '//b//', '//c//')'
+            else
+                text = '('//a//' * '//b//' + '//c//')'
+            end if
+        end function fused
+
     end subroutine device_spline
 
     !> Order in x_3 of a result, and the column of the sums over x_1 and x_2.
