@@ -53,6 +53,9 @@ target_sources(fortgen PRIVATE
     src/fortgen_program_optimize.f90
     src/fortgen_program_emit.f90
 )
+# A trampoline marks the shared library for an executable stack, which Linux may refuse.
+target_compile_options(fortgen PRIVATE
+    $<$<COMPILE_LANG_AND_ID:Fortran,GNU>:-Werror=trampolines>)
 target_include_directories(fortgen PUBLIC
     $<BUILD_INTERFACE:${CMAKE_Fortran_MODULE_DIRECTORY}>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)

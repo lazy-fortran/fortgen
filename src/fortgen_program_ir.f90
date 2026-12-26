@@ -11,7 +11,7 @@ module fortgen_program_ir
     public :: new_expr, new_var, new_stmt, new_block, real_literal, int_literal, &
         bool_literal, binary, unary, select_expr, cast_expr, load_expr, var_expr, &
         is_constant, is_real, count_uses, remove_unused, block_weight, expr_weight, &
-        for_each_var, operands, type_of_result, copy_expr, start_hash, shifted_index, equal
+        variables_read, operands, type_of_result, copy_expr, start_hash, shifted_index, equal
 
     integer, parameter, public :: TY_NONE = 0, TY_SP = 1, TY_DP = 2, TY_I4 = 3, &
         TY_I8 = 4, TY_BOOL = 5
@@ -124,12 +124,6 @@ module fortgen_program_ir
         !> Expressions by their content, if equal ones shall be one.
         integer, allocatable :: hash(:)
     end type flat_t
-
-    abstract interface
-        subroutine visit_i(var)
-            integer, intent(in) :: var
-        end subroutine visit_i
-    end interface
 
 contains
 
@@ -687,18 +681,37 @@ contains
         kids = [e%a, e%b, e%c]
     end function operands
 
-    !> Call visit for every variable that the expression e reads, tables included.
-    recursive subroutine for_each_var(f, e, visit)
+    !> The variables that the expression e reads, tables included, one entry per read. A
+    !> list and not a callback: an internal procedure as argument needs an executable
+    !> stack, with which Linux refuses to load the shared library.
+    function variables_read(f, e) result(var)
         type(flat_t), intent(in) :: f
         integer, intent(in) :: e
-        procedure(visit_i) :: visit
+        integer, allocatable :: var(:)
+        integer :: n
 
-        if (e == 0) return
-        if (f%expr(e)%op == OP_VAR .or. f%expr(e)%op == OP_LOAD) call visit(f%expr(e)%var)
-        call for_each_var(f, f%expr(e)%a, visit)
-        call for_each_var(f, f%expr(e)%b, visit)
-        call for_each_var(f, f%expr(e)%c, visit)
-    end subroutine for_each_var
+        allocate (var(8))
+        n = 0
+        call collect_variables(f, e, var, n)
+        var = var(:n)
+    end function variables_read
+
+    recursive subroutine collect_variables(f, e, var, n)
+        type(flat_t), intent(in) :: f
+        integer, intent(in) :: e
+        integer, allocatable, intent(inout) :: var(:)
+        integer, intent(inout) :: n
+
+        if (e <= 0) return
+        if (f%expr(e)%op == OP_VAR .or. f%expr(e)%op == OP_LOAD) then
+            if (n == size(var)) var = [var, spread(0, 1, n)]
+            n = n + 1
+            var(n) = f%expr(e)%var
+        end if
+        call collect_variables(f, f%expr(e)%a, var, n)
+        call collect_variables(f, f%expr(e)%b, var, n)
+        call collect_variables(f, f%expr(e)%c, var, n)
+    end subroutine collect_variables
 
     !> Number of operations below a block.
     recursive integer function block_weight(f, b) result(w)
@@ -746,8 +759,8 @@ contains
             if (b == 0) return
             do i = 1, f%block(b)%n
                 associate (s => f%stmt(f%block(b)%stmts(i)))
-                    call for_each_var(f, s%e, read_it)
-                    call for_each_var(f, s%e2, read_it)
+                    call read_it(variables_read(f, s%e))
+                    call read_it(variables_read(f, s%e2))
                     if (s%what == S_SET) f%var(s%var)%sets = f%var(s%var)%sets + 1
                     if (s%what == S_SPLINE) then
                         associate (p => f%spline(s%var))
@@ -784,7 +797,7 @@ contains
             end do
         end subroutine visit_block
 
-        subroutine read_it(var)
+        impure elemental subroutine read_it(var)
             integer, intent(in) :: var
 
             f%var(var)%reads = f%var(var)%reads + 1
