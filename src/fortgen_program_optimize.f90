@@ -1638,8 +1638,8 @@ contains
         do i = 1, w%h%block(b)%n
             id = w%h%block(b)%stmts(i)
             associate (s => w%h%stmt(id))
-                if (s%e > 0) call for_each_var(w%h, s%e, read_it)
-                if (s%e2 > 0) call for_each_var(w%h, s%e2, read_it)
+                call read_it(variables_read(w%h, s%e))
+                call read_it(variables_read(w%h, s%e2))
                 select case (s%what)
                 case (S_NAME)
                     held(w%name(s%var)%var) = s%var
@@ -1716,7 +1716,7 @@ contains
             end do
         end subroutine read_all
 
-        subroutine read_it(var)
+        impure elemental subroutine read_it(var)
             integer, intent(in) :: var
 
             if (var <= w%n_old) return
@@ -1985,8 +1985,8 @@ contains
                 end associate
             end select
             if (s%what == 0) cycle
-            if (s%e > 0) call for_each_var(w%h, s%e, read_it)
-            if (s%e2 > 0) call for_each_var(w%h, s%e2, read_it)
+            call read_it(variables_read(w%h, s%e))
+            call read_it(variables_read(w%h, s%e2))
         end do
 
     contains
@@ -2000,7 +2000,7 @@ contains
             end do
         end subroutine read_all
 
-        subroutine read_it(var)
+        impure elemental subroutine read_it(var)
             integer, intent(in) :: var
 
             if (var <= w%n_old) live(var) = .true.
@@ -2074,8 +2074,8 @@ contains
                         if (s%what == 0) cycle
                         if (s%what == S_SET .or. (s%what == S_LOOP .and. s%var > 0)) &
                             used(s%var) = .true.
-                        if (s%e > 0) call for_each_var(w%h, s%e, use_it)
-                        if (s%e2 > 0) call for_each_var(w%h, s%e2, use_it)
+                        call use_it(variables_read(w%h, s%e))
+                        call use_it(variables_read(w%h, s%e2))
                     end associate
                 end do
             end do
@@ -2093,7 +2093,7 @@ contains
             end do
         end subroutine find_used
 
-        subroutine use_it(var)
+        impure elemental subroutine use_it(var)
             integer, intent(in) :: var
 
             used(var) = .true.

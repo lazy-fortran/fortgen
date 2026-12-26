@@ -1160,7 +1160,7 @@ contains
         reads = .false.
         if (size(to%elem) > 1) then
             do k = 1, size(v%elem)
-                call for_each_var(s%f, v%elem(k), check)
+                call check(variables_read(s%f, v%elem(k)))
             end do
         end if
         if (reads) then
@@ -1182,7 +1182,7 @@ contains
 
     contains
 
-        subroutine check(var)
+        impure elemental subroutine check(var)
             integer, intent(in) :: var
             integer :: i
 
@@ -2037,8 +2037,8 @@ contains
             if (b == 0) return
             do i = 1, f%block(b)%n
                 associate (s => f%stmt(f%block(b)%stmts(i)))
-                    if (s%e > 0) call for_each_var(f, s%e, use_it)
-                    if (s%e2 > 0) call for_each_var(f, s%e2, use_it)
+                    call use_it(variables_read(f, s%e))
+                    call use_it(variables_read(f, s%e2))
                     select case (s%what)
                     case (S_SET)
                         set(s%var) = .true.
@@ -2101,7 +2101,7 @@ contains
                 has_turn = f%expr(s%e)%ival <= f%expr(s%e2)%ival
         end function has_turn
 
-        subroutine use_it(var)
+        impure elemental subroutine use_it(var)
             integer, intent(in) :: var
 
             read(var) = read(var) .or. .not. set(var)

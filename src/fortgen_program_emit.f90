@@ -1145,20 +1145,8 @@ contains
     logical function is_uniform(f, e)
         type(flat_t), intent(in) :: f
         integer, intent(in) :: e
-        logical :: same
 
-        same = .true.
-        call for_each_var(f, e, check)
-        is_uniform = same
-
-    contains
-
-        subroutine check(var)
-            integer, intent(in) :: var
-
-            same = same .and. f%var(var)%uniform
-        end subroutine check
-
+        is_uniform = all(f%var(variables_read(f, e))%uniform)
     end function is_uniform
 
     subroutine lanes_set(w, s, mask)
