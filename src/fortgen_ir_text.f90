@@ -7,9 +7,9 @@ module fortgen_ir_text
     use fortgen_kernel_ir, only: kernel_ir_is_typed, &
         kernel_ir_t, kernel_ir_allocate, &
         IR_LITERAL, IR_SYMBOL, IR_CONSTANT, IR_ADD, IR_MUL, IR_POW, IR_FUNCTION
-    use fortgen_kernel_emit, only: kernel_emit_spec_t, TARGET_FORTRAN_CPU
+    use fortgen_kernel_emit, only: kernel_emit_spec_t
     use fortgen_kernel_target, only: target_from_name
-    use fortgen_precision, only: PRECISION_REAL64, precision_from_name
+    use fortgen_precision, only: precision_from_name
     use fortgen_string, only: str, chars
     use fortgen_batch_layout, only: layout_is_batch, GROUP_INPUT, GROUP_OUTPUT
     implicit none

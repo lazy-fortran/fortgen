@@ -27,10 +27,9 @@ module fortgen_kernel_emit
     use fortgen_mnemonic, only: name_pool_t, mnemonic_reserved_words, mnemonic_token, &
         mnemonic_number, mnemonic_join, mnemonic_product, mnemonic_sum, mnemonic_power, &
         mnemonic_call, mnemonic_binary, mnemonic_choice, mnemonic_owned
-    use fortgen_buffer, only: buffer_t
     use fortgen_layout, only: wrap_fortran_source
     use fortgen_batch_layout, only: batch_layout_t, GROUP_INPUT, GROUP_OUTPUT, &
-        layout_is_batch, validate_batch_layout, group_column_text
+        layout_is_batch, validate_batch_layout
     implicit none
     private
 

@@ -241,7 +241,7 @@ contains
         type(work_t), intent(inout) :: w
         integer, intent(in) :: var, r
 
-        id = add_var(w, w%g%var(var)%ty, V_LOCAL)
+        id = add_var(w, (w%g%var(var)%ty), V_LOCAL)
         w%name(id)%var = var
         w%name(id)%region = r
     end function new_name
@@ -707,8 +707,8 @@ contains
         node = var_expr(w%g, id)
         call mark_born(w, body)
         do i = 1, size(tail)
-            call visit(tail(i)%b1, node)
-            call visit(tail(i)%b2, node)
+            call visit(tail(i)%b1, (node))
+            call visit(tail(i)%b2, (node))
             call add_item(w, body, tail(i))
         end do
         w%now(var) = node
@@ -799,7 +799,7 @@ contains
         end do
         do k = 1, p%results
             do j = 1, p%nq
-                sum = add_var(w, w%g%var(p%sums(j, k))%ty, V_LOCAL)
+                sum = add_var(w, (w%g%var(p%sums(j, k))%ty), V_LOCAL)
                 w%name(sum)%region = r
                 w%g%var(sum)%name = w%f%var(p%sums(j, k))%name
                 w%now(p%sums(j, k)) = var_expr(w%g, sum)
@@ -857,7 +857,7 @@ contains
             if (.not. c%written(k)) cycle
             if (c%whole(k) == 0) then
                 ! What the callee leaves alone keeps the value that was there.
-                call after(w%name(c%scalar(k))%var, merge(c%scalar(k), 0, c%kept(k)))
+                call after((w%name(c%scalar(k))%var), merge(c%scalar(k), 0, c%kept(k)))
                 cycle
             end if
             do j = 1, w%n_old
@@ -1548,7 +1548,7 @@ contains
         allocate (copy(w%g%n_var), source=0)
         do k = w%n_old + 1, size(copy)
             if (.not. w%name(k)%clash) cycle
-            copy(k) = add_var(w, w%g%var(k)%ty, V_LOCAL)
+            copy(k) = add_var(w, (w%g%var(k)%ty), V_LOCAL)
             w%g%var(copy(k))%constant = .true.
             w%g%var(copy(k))%name = w%g%var(w%name(k)%var)%name
         end do

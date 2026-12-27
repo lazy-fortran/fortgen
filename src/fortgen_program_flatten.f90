@@ -1820,7 +1820,7 @@ contains
                 end if
                 var = bound%actual(part%args(arg)%origin - n_whole)
                 if (shared_by_lanes(s%f, var)) then
-                    k = new_var(s%f, 'copy', s%f%var(var)%ty, V_LOCAL)
+                    k = new_var(s%f, 'copy', (s%f%var(var)%ty), V_LOCAL)
                     unused = new_stmt(s%f, s%here, S_SET, var=k, e=var_expr(s%f, var))
                     var = k
                 end if
@@ -2004,23 +2004,23 @@ contains
     !> it leaves alone on some way through its body.
     subroutine find_read(f)
         type(flat_t), intent(inout) :: f
-        logical :: set(f%n_var), read(f%n_var), leaving(f%n_var)
+        logical :: at_end(f%n_var), read(f%n_var), leaving(f%n_var)
         integer :: k
 
-        set = .false.
+        at_end = .false.
         read = .false.
         leaving = .true.
         ! All of a part is one branch for the lanes that take part.
         associate (s => f%stmt(f%block(1)%stmts(1)))
             if (f%block(1)%n /= 1 .or. s%what /= S_IF) error stop 'find_read: no part'
-            call follow(s%b1, set, leaving)
+            call follow(s%b1, at_end, leaving)
         end associate
         do k = 1, f%n_var
             associate (v => f%var(k))
                 if (v%class /= V_ARGUMENT .or. v%arg == 0) cycle
                 if (len(f%args(v%arg)%type) > 0) cycle
                 f%args(v%arg)%read = read(k)
-                f%args(v%arg)%kept = .not. set(k)
+                f%args(v%arg)%kept = .not. at_end(k)
             end associate
         end do
 
@@ -2037,8 +2037,8 @@ contains
             if (b == 0) return
             do i = 1, f%block(b)%n
                 associate (s => f%stmt(f%block(b)%stmts(i)))
-                    call use_it(variables_read(f, s%e))
-                    call use_it(variables_read(f, s%e2))
+                    call use_all(variables_read(f, s%e), set)
+                    call use_all(variables_read(f, s%e2), set)
                     select case (s%what)
                     case (S_SET)
                         set(s%var) = .true.
@@ -2064,13 +2064,13 @@ contains
                         return
                     case (S_SPLINE)
                         associate (p => f%spline(s%var))
-                            call use_it(p%corner)
-                            call use_it(p%stride2)
-                            call use_it(p%stride3)
+                            call use_it(p%corner, set)
+                            call use_it(p%stride2, set)
+                            call use_it(p%stride3, set)
                             do j = 1, 3
                                 do k = 1, p%orders
                                     do m = 1, p%n
-                                        call use_it(p%w(m, k, j))
+                                        call use_it(p%w(m, k, j), set)
                                     end do
                                 end do
                             end do
@@ -2081,7 +2081,7 @@ contains
                     case (S_CALL)
                         associate (c => f%call(s%var))
                             do j = 1, size(c%scalar)
-                                if (c%whole(j) == 0 .and. c%read(j)) call use_it(c%scalar(j))
+                                if (c%whole(j) == 0 .and. c%read(j)) call use_it(c%scalar(j), set)
                             end do
                             do j = 1, size(c%scalar)
                                 if (c%whole(j) == 0 .and. .not. c%kept(j)) &
@@ -2101,8 +2101,19 @@ contains
                 has_turn = f%expr(s%e)%ival <= f%expr(s%e2)%ival
         end function has_turn
 
-        impure elemental subroutine use_it(var)
+        subroutine use_all(vars, set)
+            integer, intent(in) :: vars(:)
+            logical, intent(in) :: set(:)
+            integer :: i
+
+            do i = 1, size(vars)
+                call use_it(vars(i), set)
+            end do
+        end subroutine use_all
+
+        subroutine use_it(var, set)
             integer, intent(in) :: var
+            logical, intent(in) :: set(:)
 
             read(var) = read(var) .or. .not. set(var)
         end subroutine use_it

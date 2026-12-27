@@ -6,7 +6,7 @@ program test_fortgen
     !! rejoining the continued lines reproduces the original statement exactly,
     !! and that no break landed inside a token.
     use fortgen_buffer, only: buffer_t
-    use fortgen_layout, only: put_wrapped, indent_of, DEFAULT_LINE_LIMIT
+    use fortgen_layout, only: put_wrapped
     use fortgen_banner, only: put_banner
     implicit none
 

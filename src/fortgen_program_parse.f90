@@ -2,8 +2,8 @@ module fortgen_program_parse
     !! Reader of kernel programs: scalar pointwise procedures in a subset of free-form
     !! Fortran, with derived types, constant-size arrays, IF, DO and EXIT. One module is
     !! read into a pool of nodes, which fortgen_program_flatten turns into straight code.
-    use, intrinsic :: iso_fortran_env, only: int64, real64
-    use fortgen_string, only: str_t, str, chars
+    use, intrinsic :: iso_fortran_env, only: int64
+    use fortgen_string, only: str_t, str
     implicit none
     private
 
