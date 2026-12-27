@@ -1,7 +1,7 @@
 program test_precision_storage
     use iso_fortran_env, only: int16, real64
     use ieee_arithmetic, only: ieee_is_nan, ieee_is_finite, ieee_value, &
-        ieee_positive_inf, ieee_quiet_nan
+        ieee_quiet_nan
     use fortgen_storage, only: pack_fp16, unpack_fp16, pack_bf16, unpack_bf16
     implicit none
     integer :: i, signed_word, e

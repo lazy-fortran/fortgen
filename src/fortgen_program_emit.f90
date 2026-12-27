@@ -9,7 +9,7 @@ module fortgen_program_emit
     !! a merge under a logical into branches that they fail to vectorise. On a device the
     !! branches and loops are those of the program.
     use, intrinsic :: iso_fortran_env, only: int64, real32, real64
-    use fortgen_string, only: str_t, str, chars, shortest_decimal
+    use fortgen_string, only: str, chars, shortest_decimal
     use fortgen_buffer, only: buffer_t
     use fortgen_layout, only: wrap_fortran_source, wrap_c_source
     use fortgen_program_parse, only: program_t, decl_t, N_INT
