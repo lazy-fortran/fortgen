@@ -174,6 +174,10 @@ contains
                 call evaluate(2 - kind, 2 + kind, t, s%x, y, dy, bend)
                 s%x(2) = s%x(2) + real(merge(0.5_wp, 1.0_wp, stage < 3)*y(1), dp)*0.125_dp
             end do
+            ! The same rows for all lanes, which need them only here.
+            do turn = 2, t%row_count/4
+                s%y(2) = s%y(2) + 0.01_sp*real(turn, sp)*real(t%rows(turn), sp)
+            end do
             v = dy(:, 1) + root
             if (kind == CURVED) s%x(3) = s%x(3) - real(bend, dp)*0.01_dp
             if (kind == PLAIN) s%x(3) = s%x(3) + real(sqrt(square(y(2 - kind)) + 1.0_wp), dp)
