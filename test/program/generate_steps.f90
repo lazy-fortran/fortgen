@@ -102,6 +102,8 @@ contains
             end if
             call emit_program_lanes(parts(k), source)
             write (lanes, '(a)') source
+            if (procedure == 'step' .and. k == size(parts)) call require( &
+                index(source, 't_rows(turn') > 0, 'a row for all lanes is read per lane')
             call emit_program_device(parts(k), source)
             write (device, '(a)') source
         end do

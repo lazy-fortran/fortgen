@@ -40,7 +40,8 @@ module fortgen_program_optimize
     !> `other` is the other side of a branch.
     type :: region_t
         integer :: parent = 0, n = 0, other = 0
-        logical :: loop = .false.
+        !> `whole`: some lane needs all that the region computes.
+        logical :: loop = .false., whole = .false.
         type(item_t), allocatable :: item(:)
     end type region_t
 
@@ -125,6 +126,7 @@ contains
         call start_hash(w%g)
 
         root = new_region(w, 0, .false.)
+        w%region(root)%whole = .true.
         do k = 1, f%n_var
             if (f%var(k)%arg > 0) w%g%var(k)%uniform = f%args(f%var(k)%arg)%uniform
             if (f%var(k)%class /= V_ARGUMENT .or. f%var(k)%arg == 0) cycle
@@ -433,6 +435,23 @@ contains
         end do
     end function leaves
 
+    pure recursive logical function has_exit(f, b) result(yes)
+        !! Whether block b can end the loop around it.
+        type(flat_t), intent(in) :: f
+        integer, intent(in) :: b
+        integer :: i
+
+        yes = .false.
+        if (b == 0) return
+        do i = 1, f%block(b)%n
+            associate (s => f%stmt(f%block(b)%stmts(i)))
+                if (s%what == S_EXIT) yes = .true.
+                if (s%what == S_IF) yes = yes .or. has_exit(f, s%b1) .or. &
+                    has_exit(f, s%b2)
+            end associate
+        end do
+    end function has_exit
+
     recursive subroutine read_branch(w, s, r, reached)
         type(work_t), intent(inout) :: w
         type(stmt_t), intent(in) :: s
@@ -625,6 +644,8 @@ contains
         call find_set(w%f, s%b1, set)
         l%var = pack([(k, k=1, w%n_old)], set)
         body = new_region(w, r, .true.)
+        ! The loop ends when no lane is left, and an exit can be the one of the last lane.
+        w%region(body)%whole = .not. has_exit(w%f, s%b1)
         if (s%var > 0) then
             e = value(w, s%e, r)
             e2 = value(w, s%e2, r)
@@ -1117,7 +1138,8 @@ contains
                 return
             end if
             w%same(node) = .true.
-            if (x%op == OP_LOAD) w%same(node) = is_constant(w%g, x%a) .or. w%born(node) == 1
+            if (x%op == OP_LOAD) w%same(node) = is_constant(w%g, x%a) .or. &
+                w%region(w%born(node))%whole
             kid = operands(x)
             do k = 1, 3
                 if (kid(k) == 0) cycle
