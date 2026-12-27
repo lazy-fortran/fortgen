@@ -263,12 +263,12 @@ contains
         integer :: k
 
         j = i - 1
-        call digits()
+        call pass_digits(s, j)
         if (j < len(s)) then
             ! "1.and." is no number with a fraction.
             if (s(j + 1:j + 1) == '.' .and. .not. dotted_word(s, j + 1)) then
                 j = j + 1
-                call digits()
+                call pass_digits(s, j)
             end if
         end if
         if (j < len(s)) then
@@ -280,7 +280,7 @@ contains
                 if (k <= len(s)) then
                     if (is_digit(s(k:k))) then
                         j = k
-                        call digits()
+                        call pass_digits(s, j)
                     end if
                 end if
             end if
@@ -295,16 +295,17 @@ contains
             end if
         end if
 
-    contains
-
-        pure subroutine digits()
-            do while (j < len(s))
-                if (.not. is_digit(s(j + 1:j + 1))) exit
-                j = j + 1
-            end do
-        end subroutine digits
-
     end function number_end
+
+    pure subroutine pass_digits(s, j)
+        character(*), intent(in) :: s
+        integer, intent(inout) :: j
+
+        do while (j < len(s))
+            if (.not. is_digit(s(j + 1:j + 1))) exit
+            j = j + 1
+        end do
+    end subroutine pass_digits
 
     !> Whether an operator or constant in dots starts at i.
     pure logical function dotted_word(s, i)
