@@ -378,8 +378,10 @@ if(FORTGEN_BUILD_TESTING)
         ${CMAKE_CURRENT_BINARY_DIR}/batch_kernel_fortran.f90
         ${CMAKE_CURRENT_BINARY_DIR}/batch_kernel_fortran-batch.f90)
     if(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
-        # Bitwise equality with the scalar leaf needs the same contraction.
-        target_compile_options(test_batch_compiled PRIVATE -ffp-contract=off)
+        # Bitwise equality with the scalar leaf needs the same contraction and
+        # the scalar sin and exp: the vector ones of glibc differ in the last bit.
+        target_compile_options(test_batch_compiled PRIVATE -ffp-contract=off
+            -fno-tree-vectorize)
     endif()
     add_test(NAME batch_compiled COMMAND test_batch_compiled)
     # The threaded batch over several blocks of rows on several threads.
@@ -399,7 +401,8 @@ if(FORTGEN_BUILD_TESTING)
         ${CMAKE_CURRENT_BINARY_DIR}/batch_kernel_threaded.f90)
     target_link_libraries(test_batch_threaded PRIVATE OpenMP::OpenMP_Fortran)
     if(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
-        target_compile_options(test_batch_threaded PRIVATE -ffp-contract=off)
+        target_compile_options(test_batch_threaded PRIVATE -ffp-contract=off
+            -fno-tree-vectorize)
     endif()
     add_test(NAME batch_threaded COMMAND test_batch_threaded)
     set_tests_properties(batch_threaded PROPERTIES ENVIRONMENT OMP_NUM_THREADS=4)
