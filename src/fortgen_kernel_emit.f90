@@ -3787,7 +3787,7 @@ contains
         if (len(chars(spec%regenerate_command)) > 0) then
             call b%append(chars(spec%regenerate_command))
         else
-            call b%append("fo exec ")
+            call b%append("fo run ")
             call b%append(chars(spec%generator))
         end if
         call b%newline()
