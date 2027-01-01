@@ -45,7 +45,10 @@ end
 Node IDs must be contiguous and topological. Symbols and names must not contain
 whitespace. The supported target names are `default`, `fortran_cpu`,
 `fortran_openmp_target`, `fortran_openacc`,
-`fortran_openmp_target+fortran_openacc`, and `cuda`.
+`fortran_openmp_target+fortran_openacc`, `cuda`, `metal` and
+`fortran_openmp_simd`. The last one marks the host Fortran leaf with
+`!$omp declare simd`. Optional `uniform NAME` records after the `out` records
+name its arguments that have one value for all points of a vectorised loop.
 
 The format is versioned. Incompatible semantic changes require a new header.
 A new canonical function name is a compatible addition and keeps the `v1`

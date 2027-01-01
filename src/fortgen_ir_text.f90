@@ -8,8 +8,8 @@ module fortgen_ir_text
         kernel_ir_t, kernel_ir_allocate, &
         IR_LITERAL, IR_SYMBOL, IR_CONSTANT, IR_ADD, IR_MUL, IR_POW, IR_FUNCTION
     use fortgen_kernel_emit, only: kernel_emit_spec_t
-    use fortgen_kernel_target, only: target_from_name
-    use fortgen_precision, only: precision_from_name
+    use fortgen_kernel_target, only: target_from_name, target_name
+    use fortgen_precision, only: precision_from_name, precision_name
     use fortgen_string, only: str, chars
     use fortgen_batch_layout, only: layout_is_batch, GROUP_INPUT, GROUP_OUTPUT
     implicit none
@@ -92,7 +92,7 @@ contains
                 n_outputs = n_outputs + 1
             case ("group")
                 n_groups = n_groups + 1
-            case ("place")
+            case ("place", "uniform")
             case ("node")
                 idx = 0
                 kind = ""
@@ -198,6 +198,11 @@ contains
                 out_cursor = out_cursor + 1
                 spec%outputs(out_cursor) = str(trim(token))
                 ir%outputs(out_cursor) = root
+            case ("uniform")
+                token = ""
+                read(line, *, iostat=ios) tag, token
+                if (.not. allocated(spec%uniform)) allocate (spec%uniform(0))
+                spec%uniform = [spec%uniform, str(trim(token))]
             case ("group")
                 ! group NAME in|out [WIDTH]; no width is a rank-one group.
                 token = ""
@@ -381,14 +386,19 @@ contains
         end if
         write(unit, "(a)") "fortgen.kernel_ir.v1"
         write(unit, "(a,1x,a)") "kernel", chars(spec%name)
-        write(unit, "(a,1x,a)") "precision", precision_text(spec%precision)
-        write(unit, "(a,1x,a)") "target", target_text(spec%target)
+        write(unit, "(a,1x,a)") "precision", precision_name(spec%precision)
+        write(unit, "(a,1x,a)") "target", target_name(spec%target)
         do i = 1, size(spec%args)
             write(unit, "(a,1x,a)") "arg", chars(spec%args(i))
         end do
         do i = 1, size(spec%outputs)
             write(unit, "(a,1x,a,1x,i0)") "out", chars(spec%outputs(i)), ir%outputs(i)
         end do
+        if (allocated(spec%uniform)) then
+            do i = 1, size(spec%uniform)
+                write(unit, "(a,1x,a)") "uniform", chars(spec%uniform(i))
+            end do
+        end if
         if (layout_is_batch(spec%layout)) call write_layout(unit, spec)
         do i = 1, ir%n_nodes
             select case (ir%nodes(i)%operation)
@@ -455,31 +465,5 @@ contains
                 chars(spec%layout%names(g)), max(1, spec%layout%output_column(k))
         end do
     end subroutine write_layout
-
-    pure function precision_text(value) result(text)
-        integer, intent(in) :: value
-        character(:), allocatable :: text
-        select case(value)
-        case (1); text = "real64"
-        case (2); text = "real32"
-        case (3); text = "mixed"
-        case default; text = "invalid"
-        end select
-    end function precision_text
-
-    pure function target_text(value) result(text)
-        integer, intent(in) :: value
-        character(:), allocatable :: text
-        select case(value)
-        case (-1); text = "default"
-        case (0); text = "fortran_cpu"
-        case (1); text = "fortran_openmp_target"
-        case (2); text = "fortran_openacc"
-        case (3); text = "fortran_openmp_target+fortran_openacc"
-        case (4); text = "cuda"
-        case (5); text = "metal"
-        case default; text = "invalid"
-        end select
-    end function target_text
 
 end module fortgen_ir_text
