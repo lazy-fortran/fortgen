@@ -5,6 +5,7 @@
   Fortran, written for vector lanes, CUDA and Metal from one source.
 - Kernel programs: a table entry that all lanes read in a loop is read once.
 - Lines of generated source break outside of parentheses where possible.
+- Target `fortran_openmp_simd`: a Fortran leaf with `!$omp declare simd`.
 
 ## 0.2.0 (2026-11-14)
 - Shared scalar and exact-expression intermediate representations.

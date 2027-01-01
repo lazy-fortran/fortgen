@@ -5,7 +5,8 @@ program test_batch_emitter
     use fortgen_ir_text, only: read_kernel_ir_file, write_kernel_ir_file
     use fortgen_kernel_ir, only: kernel_ir_t
     use fortgen_kernel_emit, only: kernel_emit_spec_t, emit_fortran_batch_ir, &
-        emit_cuda_batch_ir, emit_jax_batch_ir, TARGET_DEFAULT, TARGET_CUDA
+        emit_cuda_batch_ir, emit_jax_batch_ir, emit_fortran_kernel_ir, emit_jax_grad_ir, TARGET_DEFAULT, &
+        TARGET_CUDA, TARGET_FORTRAN_OPENMP_SIMD
     use fortgen_string, only: str, str_t, chars
     implicit none
 
@@ -129,6 +130,24 @@ program test_batch_emitter
     deallocate (changed%layout%names)
     source = emit_fortran_batch_ir(ir, changed, ok, message)
     call require(.not. ok .and. index(message, "needs a batch layout") > 0, "no layout")
+    ! The leaf for vectorised loops: the directive stands first in the body.
+    changed = spec
+    changed%target = TARGET_FORTRAN_OPENMP_SIMD
+    changed%uniform = [str("A")]
+    call write_kernel_ir_file(copy, ir, changed, ok, message)
+    call require(ok, message)
+    call read_kernel_ir_file(copy, again, reread, ok, message)
+    call require(ok, message)
+    source = emit_fortran_kernel_ir(again, reread, ok, message)
+    call require(ok, message)
+    call require(index(chars(source), "subroutine batch_kernel(x, y, a, f, g, h)"// &
+        new_line("a")//"    !$omp declare simd uniform(a)"//new_line("a")) > 0, "declare simd")
+    changed%uniform = [str("f")]
+    source = emit_fortran_kernel_ir(ir, changed, ok, message)
+    call require(.not. ok .and. index(message, "not an argument: f") > 0, "uniform output")
+    deallocate (changed%args)
+    source = emit_jax_grad_ir(ir, changed, ir, spec, ok, message)
+    call require(.not. ok .and. index(message, "argument names are not") > 0, "no arguments")
     write(*, "(a)") "test_batch_emitter: all checks passed"
 
 contains

@@ -261,7 +261,7 @@ contains
         call require(target_from_name("metal") == TARGET_METAL, "metal name parse")
         call require(target_from_name("cuda") == TARGET_CUDA, "cuda name parse")
         call require(target_from_name("metall") == -999, "near-miss name accepted")
-        call require(.not. target_is_valid(6), "unassigned target identity accepted")
+        call require(.not. target_is_valid(7), "unassigned target identity accepted")
         call target_directives(TARGET_METAL, .false., .false., openmp, openacc)
         call require(.not. openmp .and. .not. openacc, &
             "metal target emitted an offload directive")

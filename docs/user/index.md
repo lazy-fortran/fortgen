@@ -24,7 +24,7 @@ $$
 |---|---|
 | `kernel NAME` | name of the emitted procedure |
 | `precision real64` | arithmetic precision: `real64`, `real32` or `mixed`, see [Precision](|url|/page/user/precision.html) |
-| `target default` | `default`, `fortran_cpu`, `fortran_openmp_target`, `fortran_openacc`, `cuda` |
+| `target default` | `default`, `fortran_cpu`, `fortran_openmp_target`, `fortran_openacc`, `cuda`, `metal`, `fortran_openmp_simd` |
 | `arg NAME` | input, in call order |
 | `out NAME NODE` | output and the node that holds it |
 | `node ID OP N OPERANDS...` | operation `OP` on `N` earlier nodes |

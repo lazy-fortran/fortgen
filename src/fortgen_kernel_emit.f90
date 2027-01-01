@@ -20,6 +20,7 @@ module fortgen_kernel_emit
         TARGET_DUAL_VALUE => TARGET_FORTRAN_OPENMP_TARGET_AND_OPENACC, &
         TARGET_CUDA_VALUE => TARGET_CUDA, &
         TARGET_METAL_VALUE => TARGET_METAL, &
+        TARGET_SIMD_VALUE => TARGET_FORTRAN_OPENMP_SIMD, &
         target_directives, target_is_valid, target_name
     use fortgen_precision, only: PRECISION_REAL64, PRECISION_REAL32, &
         PRECISION_MIXED, precision_is_valid, precision_name
@@ -43,7 +44,7 @@ module fortgen_kernel_emit
     public :: TARGET_DEFAULT, TARGET_FORTRAN_CPU
     public :: TARGET_FORTRAN_OPENMP_TARGET, TARGET_FORTRAN_OPENACC
     public :: TARGET_FORTRAN_OPENMP_TARGET_AND_OPENACC, TARGET_CUDA
-    public :: TARGET_METAL
+    public :: TARGET_METAL, TARGET_FORTRAN_OPENMP_SIMD
     public :: target_name
     public :: PRECISION_REAL64, PRECISION_REAL32, PRECISION_MIXED
     public :: precision_name
@@ -57,6 +58,7 @@ module fortgen_kernel_emit
     integer, parameter :: TARGET_FORTRAN_OPENMP_TARGET_AND_OPENACC = TARGET_DUAL_VALUE
     integer, parameter :: TARGET_CUDA = TARGET_CUDA_VALUE
     integer, parameter :: TARGET_METAL = TARGET_METAL_VALUE
+    integer, parameter :: TARGET_FORTRAN_OPENMP_SIMD = TARGET_SIMD_VALUE
     integer, parameter :: dp = real64
     integer, parameter :: BACKEND_FORTRAN = 1
     integer, parameter :: BACKEND_CUDA = 2
@@ -66,9 +68,15 @@ module fortgen_kernel_emit
     integer, parameter :: BACKEND_WARP = 6
     integer, parameter :: BACKEND_TORCH = 7
 
+    !> Choices that shape the source before a compiler sees it. None relies on
+    !> fast-math reassociation by the compiler.
     type :: kernel_emission_policy_t
+        !> Integer powers up to this magnitude become products, negative ones
+        !> products of a reciprocal. Zero keeps the powers.
         integer :: small_power_limit = 3
+        !> Exact zeros and ones disappear, exact constant powers are folded.
         logical :: fold_exact_constants = .true.
+        !> The reciprocal of a constant becomes a literal.
         logical :: eliminate_constant_divisions = .true.
         !> Several literal operands of one sum or product become one literal,
         !> 2*x*0.5 becomes x, at the price of the rounding of their product.
@@ -76,6 +84,8 @@ module fortgen_kernel_emit
         !> b**(n/2) becomes sqrt(b)**n: a square root and multiplications
         !> instead of a general power.
         logical :: half_powers_as_sqrt = .true.
+        !> Products used once stand inside their sum, where a compiler can form
+        !> a fused multiply-add.
         logical :: shape_fma = .true.
     end type kernel_emission_policy_t
 
@@ -106,6 +116,9 @@ module fortgen_kernel_emit
         !> Fortran batch only: run the loop on a thread team. Leave it off when
         !> the caller is inside its own parallel region.
         logical :: batch_threaded = .false.
+        !> TARGET_FORTRAN_OPENMP_SIMD only: arguments with one value for all
+        !> points of a vectorised loop.
+        type(str_t), allocatable :: uniform(:)
     end type kernel_emit_spec_t
 
 contains
@@ -1231,6 +1244,9 @@ contains
 
         source = str("")
         ok = .false.
+        message = ""
+        if (.not. names_allocated(primal_spec, message)) return
+        if (.not. names_allocated(jvp_spec, message)) return
         n_args = size(primal_spec%args)
         n_outputs = size(primal_spec%outputs)
         name = chars(primal_spec%name)
@@ -1447,11 +1463,13 @@ contains
         character(:), allocatable :: lang
         integer :: n_args, n_outputs, k
 
+        ok = .false.
+        message = ""
+        if (.not. names_allocated(primal_spec, message)) return
+        if (.not. names_allocated(vjp_spec, message)) return
         lang = backend_name(backend)
         n_args = size(primal_spec%args)
         n_outputs = size(primal_spec%outputs)
-        ok = .false.
-        message = ""
         if (vjp_spec%precision /= primal_spec%precision) then
             message = "kernel emitter: "//lang//" gradient precision differs from the primal"
             return
@@ -1681,14 +1699,7 @@ contains
         message = ""
         mapped_ir = ir
         mapped_spec = spec
-        if (.not. allocated(spec%args)) then
-            message = "kernel emitter: argument names are not allocated"
-            return
-        end if
-        if (.not. allocated(spec%outputs)) then
-            message = "kernel emitter: output names are not allocated"
-            return
-        end if
+        if (.not. names_allocated(spec, message)) return
         n_args = size(spec%args)
         n_outputs = size(spec%outputs)
         allocate (original_names(n_args + n_outputs))
@@ -1703,6 +1714,21 @@ contains
         if (.not. map_ok) return
         mapped_spec%args = emitted_names(1:n_args)
         if (n_outputs > 0) mapped_spec%outputs = emitted_names(n_args + 1:)
+        if (spec%target == TARGET_FORTRAN_OPENMP_SIMD .and. allocated(spec%uniform)) then
+            do k = 1, size(spec%uniform)
+                found = .false.
+                do j = 1, n_args
+                    if (.not. same_fortran_name(chars(spec%uniform(k)), &
+                        chars(spec%args(j)))) cycle
+                    mapped_spec%uniform(k) = emitted_names(j)
+                    found = .true.
+                end do
+                if (found) cycle
+                message = "kernel emitter: uniform name is not an argument: "// &
+                    chars(spec%uniform(k))
+                return
+            end do
+        end if
 
         do k = 1, ir%n_nodes
             if (ir%nodes(k)%operation /= IR_SYMBOL) cycle
@@ -2166,6 +2192,20 @@ contains
             call append_arguments(b, spec, BACKEND_FORTRAN)
             call b%append(")")
             call b%newline()
+            if (spec%target == TARGET_FORTRAN_OPENMP_SIMD) then
+                ! Without a name the directive applies to the enclosing procedure.
+                ! Older gfortran rejects the named form in a module procedure.
+                call b%append("    !$omp declare simd")
+                if (allocated(spec%uniform)) then
+                    do k = 1, size(spec%uniform)
+                        if (k == 1) call b%append(" uniform(")
+                        if (k > 1) call b%append(", ")
+                        call b%append(chars(spec%uniform(k)))
+                        if (k == size(spec%uniform)) call b%append(")")
+                    end do
+                end if
+                call b%newline()
+            end if
             if (kernel_ir_is_typed(ir)) then
                 call b%append("    use, intrinsic :: iso_fortran_env, only: real32, real64")
             else if (spec%precision == PRECISION_REAL32) then
@@ -2415,18 +2455,11 @@ contains
                 "binary64 leaf"
             return
         end if
+        if (.not. names_allocated(spec, message)) return
         if (python_family(backend)) then
             call validate_python_spec(spec, backend, ok, message)
             if (.not. ok) return
             ok = .false.
-        end if
-        if (.not. allocated(spec%args)) then
-            message = "kernel emitter: argument names are not allocated"
-            return
-        end if
-        if (.not. allocated(spec%outputs)) then
-            message = "kernel emitter: output names are not allocated"
-            return
         end if
         if (size(spec%outputs) /= size(ir%outputs)) then
             message = "kernel emitter: output names do not match roots"
@@ -2924,6 +2957,17 @@ contains
         end do
         ok = .true.
     end subroutine validate_python_spec
+
+    logical function names_allocated(spec, message)
+        type(kernel_emit_spec_t), intent(in) :: spec
+        character(:), allocatable, intent(inout) :: message
+
+        names_allocated = allocated(spec%args) .and. allocated(spec%outputs)
+        if (.not. allocated(spec%outputs)) &
+            message = "kernel emitter: output names are not allocated"
+        if (.not. allocated(spec%args)) &
+            message = "kernel emitter: argument names are not allocated"
+    end function names_allocated
 
     logical function duplicate_name(names, index)
         type(str_t), intent(in) :: names(:)

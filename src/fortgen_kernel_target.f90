@@ -9,7 +9,7 @@ module fortgen_kernel_target
     public :: TARGET_DEFAULT, TARGET_FORTRAN_CPU
     public :: TARGET_FORTRAN_OPENMP_TARGET, TARGET_FORTRAN_OPENACC
     public :: TARGET_FORTRAN_OPENMP_TARGET_AND_OPENACC, TARGET_CUDA
-    public :: TARGET_METAL
+    public :: TARGET_METAL, TARGET_FORTRAN_OPENMP_SIMD
     public :: target_directives, target_is_valid, target_name, target_from_name
 
     !> Preserve the pre-descriptor API: its legacy logical flags decide the
@@ -29,6 +29,9 @@ module fortgen_kernel_target
     !> the Metal backend itself. Metal has no binary64 type, so this target
     !> carries real32 leaves only.
     integer, parameter :: TARGET_METAL = 5
+    !> Host Fortran leaf with `!$omp declare simd`, which a vectorised loop
+    !> calls for several points at once.
+    integer, parameter :: TARGET_FORTRAN_OPENMP_SIMD = 6
 
 contains
 
@@ -40,7 +43,7 @@ contains
         case (TARGET_DEFAULT, TARGET_FORTRAN_CPU, &
                 TARGET_FORTRAN_OPENMP_TARGET, TARGET_FORTRAN_OPENACC, &
                 TARGET_FORTRAN_OPENMP_TARGET_AND_OPENACC, TARGET_CUDA, &
-                TARGET_METAL)
+                TARGET_METAL, TARGET_FORTRAN_OPENMP_SIMD)
             valid = .true.
         case default
             valid = .false.
@@ -66,6 +69,8 @@ contains
             name = "cuda"
         case (TARGET_METAL)
             name = "metal"
+        case (TARGET_FORTRAN_OPENMP_SIMD)
+            name = "fortran_openmp_simd"
         case default
             name = "invalid"
         end select
@@ -93,7 +98,8 @@ contains
         case (TARGET_FORTRAN_OPENMP_TARGET_AND_OPENACC)
             emit_openmp = .true.
             emit_openacc = .true.
-        case (TARGET_FORTRAN_CPU, TARGET_CUDA, TARGET_METAL)
+        case (TARGET_FORTRAN_CPU, TARGET_CUDA, TARGET_METAL, &
+                TARGET_FORTRAN_OPENMP_SIMD)
             continue
         end select
     end subroutine target_directives
@@ -109,6 +115,7 @@ contains
             target = TARGET_FORTRAN_OPENMP_TARGET_AND_OPENACC
         case ("cuda"); target = TARGET_CUDA
         case ("metal"); target = TARGET_METAL
+        case ("fortran_openmp_simd"); target = TARGET_FORTRAN_OPENMP_SIMD
         case default; target = -999
         end select
     end function target_from_name
